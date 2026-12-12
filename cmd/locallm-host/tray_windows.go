@@ -16,6 +16,16 @@ import (
 // §11.2: главная горутина закреплена за главным потоком ОС; в нём runTray крутит цикл сообщений трея.
 func init() { runtime.LockOSThread() }
 
+func configureDesktop(s *sys) {
+	s.dialog = showDialog
+	s.openURL = desktop.OpenURL
+	s.pickFolder = desktop.PickFolder
+	s.tray = runTray
+	s.confirm = confirmDialog
+	s.openFile = desktop.OpenFile
+	s.openFolder = desktop.OpenFolder
+}
+
 // runTray — шаг 10 §4.7: значок и меню в главном потоке. Возвращается после Driver.Quit (выход хоста) или с ошибкой
 // создания значка (хост работает дальше без него).
 func runTray(h *host) error {
@@ -46,11 +56,12 @@ func (h *host) trayApp(auto autostarter) *trayApp {
 		confirm, dialog = func(string) bool { return true }, func(string) {}
 	}
 	return &trayApp{
-		ctl:       h.ctl,
-		snapshot:  h.sched.Snapshot,
-		confirm:   confirm,
-		dialog:    dialog,
-		openPanel: h.openPanel,
+		ctl:         h.ctl,
+		snapshot:    h.sched.Snapshot,
+		confirm:     confirm,
+		dialog:      dialog,
+		openPanel:   h.openPanel,
+		openPanelAt: h.openPanelAt,
 		openLog: func() error {
 			p, err := filepath.Abs(h.logPath) // logging.dir в конфиге может быть относительным
 			if err != nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 )
@@ -92,6 +93,9 @@ func (l Lang) Num1(v float64) string {
 // второго экземпляра, до чтения конфига. Нет LOCALAPPDATA — "" (язык не сохраняется).
 func DefaultPath() string {
 	dir := os.Getenv("LOCALAPPDATA")
+	if runtime.GOOS != "windows" {
+		dir, _ = os.UserConfigDir()
+	}
 	if dir == "" {
 		return ""
 	}

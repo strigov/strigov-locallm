@@ -14,18 +14,20 @@ import (
 type Action int
 
 const (
-	ActLoad      Action = iota + 1 // пункт подменю «Загрузить»; Click.Model — имя
-	ActMore                        // «Остальные — в панели»
-	ActUnload                      // «Выгрузить модель (освободить видеокарту)»
-	ActForce                       // «Прервать запросы и выгрузить»
-	ActPause                       // «Пауза»
-	ActResume                      // «Продолжить»
-	ActPanel                       // «Открыть панель»
-	ActLog                         // «Открыть журнал»
-	ActFolder                      // «Открыть папку настроек»
-	ActAutostart                   // флажок «Запускать при входе в Windows»; Click.Checked — состояние до щелчка
-	ActQuit                        // «Выход»
-	ActLang                        // пункт подменю «Язык»; Click.Lang — выбранный язык
+	ActLoad       Action = iota + 1 // пункт подменю «Загрузить»; Click.Model — имя
+	ActMore                         // «Остальные — в панели»
+	ActUnload                       // «Выгрузить модель (освободить видеокарту)»
+	ActForce                        // «Прервать запросы и выгрузить»
+	ActPause                        // «Пауза»
+	ActResume                       // «Продолжить»
+	ActPanel                        // «Открыть панель»
+	ActLog                          // «Открыть журнал»
+	ActFolder                       // «Открыть папку настроек»
+	ActAutostart                    // флажок «Запускать при входе в Windows»; Click.Checked — состояние до щелчка
+	ActQuit                         // «Выход»
+	ActLang                         // пункт подменю «Язык»; Click.Lang — выбранный язык
+	ActRuntimes                     // «Рантаймы и папки…» (§12.1 v3)
+	ActAddRuntime                   // «Добавить рантайм…» (§12.1 v3)
 )
 
 // String — имя действия для журнала.
@@ -55,6 +57,10 @@ func (a Action) String() string {
 		return "quit"
 	case ActLang:
 		return "language"
+	case ActRuntimes:
+		return "runtimes"
+	case ActAddRuntime:
+		return "add_runtime"
 	}
 	return "unknown"
 }
@@ -130,6 +136,8 @@ type Menu struct {
 	force     *entry
 	pause     *entry
 	panel     *entry
+	runtimes  *entry
+	addRT     *entry
 	logItem   *entry
 	folder    *entry
 	autostart *entry
@@ -155,6 +163,8 @@ func NewMenu(d Driver, lang i18n.Lang, onClick func(Click)) *Menu {
 	m.pause = add(i18n.MenuPause)
 	d.AddSeparator()
 	m.panel = add(i18n.MenuPanel)
+	m.runtimes = add(i18n.MenuRuntimes)
+	m.addRT = add(i18n.MenuAddRuntime)
 	m.logItem = add(i18n.MenuLog)
 	m.folder = add(i18n.MenuFolder)
 	m.autostart = newEntry(d.AddCheckbox(lang.T(i18n.MenuAutostart), false), lang.T(i18n.MenuAutostart))
@@ -175,6 +185,8 @@ func NewMenu(d Driver, lang i18n.Lang, onClick func(Click)) *Menu {
 		return Click{Action: ActPause}
 	})
 	m.watch(m.panel.it, func() Click { return Click{Action: ActPanel} })
+	m.watch(m.runtimes.it, func() Click { return Click{Action: ActRuntimes} })
+	m.watch(m.addRT.it, func() Click { return Click{Action: ActAddRuntime} })
 	m.watch(m.logItem.it, func() Click { return Click{Action: ActLog} })
 	m.watch(m.folder.it, func() Click { return Click{Action: ActFolder} })
 	m.watch(m.autostart.it, func() Click { return Click{Action: ActAutostart, Checked: m.auto} })
@@ -214,7 +226,8 @@ func (m *Menu) SetLang(l i18n.Lang) {
 		e *entry
 		k i18n.Key
 	}{{m.load, i18n.MenuLoad}, {m.unload, i18n.MenuUnload}, {m.force, i18n.MenuForce}, {m.pause, pause},
-		{m.panel, i18n.MenuPanel}, {m.logItem, i18n.MenuLog}, {m.folder, i18n.MenuFolder},
+		{m.panel, i18n.MenuPanel}, {m.runtimes, i18n.MenuRuntimes}, {m.addRT, i18n.MenuAddRuntime},
+		{m.logItem, i18n.MenuLog}, {m.folder, i18n.MenuFolder},
 		{m.autostart, i18n.MenuAutostart}, {m.language, i18n.MenuLanguage}, {m.quit, i18n.MenuQuit}} {
 		e.e.set(l.T(e.k), e.e.enabled, true)
 	}
@@ -267,14 +280,14 @@ func (m *Menu) Apply(v MenuView) {
 			s := &slot{entry: newEntry(m.load.it.AddSubItem(li.Title), li.Title)}
 			m.slots = append(m.slots, s)
 			m.watch(s.it, func() Click {
-				if s.id == "" {
+				if s.id == "" || !s.enabled { // скрытый или неактивный пункт (модель недоступного рантайма)
 					return Click{}
 				}
 				return Click{Action: ActLoad, Model: s.id}
 			})
 		}
 		m.slots[i].id = li.ID
-		m.slots[i].set(li.Title, true, true)
+		m.slots[i].set(li.Title, !v.Unavailable[li.ID], true)
 	}
 	for _, s := range m.slots[len(v.Load):] {
 		s.id = ""

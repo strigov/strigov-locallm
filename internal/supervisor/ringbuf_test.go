@@ -12,10 +12,10 @@ func TestRingBufferWrapsAndKeepsLast(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		b.Add(fmt.Sprint(i))
 	}
-	if got := b.Last(10); !reflect.DeepEqual(got, []string{"3", "4", "5"}) {
+	if _, got := b.Snapshot(10); !reflect.DeepEqual(got, []string{"3", "4", "5"}) {
 		t.Fatalf("last %v", got)
 	}
-	if got := b.Last(2); !reflect.DeepEqual(got, []string{"4", "5"}) {
+	if _, got := b.Snapshot(2); !reflect.DeepEqual(got, []string{"4", "5"}) {
 		t.Fatalf("last2 %v", got)
 	}
 }
@@ -23,7 +23,8 @@ func TestRingBufferWrapsAndKeepsLast(t *testing.T) {
 func TestRingBufferTruncatesLongLines(t *testing.T) {
 	b := newRingBuffer(2)
 	b.Add(strings.Repeat("я", 2000)) // 4000 байт
-	if got := b.Last(1)[0]; len(got) > maxLineBytes || !strings.HasPrefix(got, "яя") {
+	_, snap := b.Snapshot(1)
+	if got := snap[0]; len(got) > maxLineBytes || !strings.HasPrefix(got, "яя") {
 		t.Fatalf("len %d", len(got))
 	}
 }

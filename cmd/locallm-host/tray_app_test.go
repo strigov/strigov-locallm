@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/strigov/strigov-locallm/internal/config"
 	"github.com/strigov/strigov-locallm/internal/control"
 	"github.com/strigov/strigov-locallm/internal/i18n"
 	"github.com/strigov/strigov-locallm/internal/scheduler"
@@ -92,12 +93,15 @@ func newTrayRig() *trayRig {
 		confirm:   func(s string) bool { r.confirms = append(r.confirms, s); return r.answer },
 		dialog:    func(s string) { r.dialogs = append(r.dialogs, s) },
 		openPanel: func() { r.events = append(r.events, "panel") },
-		openLog:   func() error { r.events = append(r.events, "log"); return nil },
-		openDir:   func() error { r.events = append(r.events, "folder"); return nil },
-		auto:      r.auto,
-		menu:      r.menu,
-		quit:      func() { r.events = append(r.events, "quit") },
-		log:       slog.New(slog.NewTextHandler(r.log, nil)),
+		openPanelAt: func(target string) {
+			r.events = append(r.events, "panel at "+target)
+		},
+		openLog: func() error { r.events = append(r.events, "log"); return nil },
+		openDir: func() error { r.events = append(r.events, "folder"); return nil },
+		auto:    r.auto,
+		menu:    r.menu,
+		quit:    func() { r.events = append(r.events, "quit") },
+		log:     slog.New(slog.NewTextHandler(r.log, nil)),
 	}
 	return r
 }
@@ -202,5 +206,34 @@ func TestTrayLanguage(t *testing.T) {
 	r.app.handle(tray.Click{Action: tray.ActLang, Lang: i18n.ZH})
 	if i18n.Current() != i18n.ZH || !strings.Contains(r.log.String(), "disk full") {
 		t.Fatalf("current %q, log %s", i18n.Current(), r.log)
+	}
+}
+
+// §12.1 v3: «Рантаймы и папки…» и «Добавить рантайм…» открывают панель через OpenPanelAt с целями runtimes и
+// add-runtime; контроллер не вызывается; «Открыть панель» — прежний OpenPanel.
+func TestTrayRuntimeItems(t *testing.T) {
+	r := newTrayRig()
+	for _, c := range []tray.Click{{Action: tray.ActRuntimes}, {Action: tray.ActAddRuntime}, {Action: tray.ActPanel}} {
+		r.app.handle(c)
+	}
+	if want := []string{"panel at runtimes", "panel at add-runtime", "panel"}; !slices.Equal(r.events, want) {
+		t.Fatalf("events %q", r.events)
+	}
+	if len(r.ctl.calls) != 0 || len(r.confirms) != 0 || len(r.dialogs) != 0 {
+		t.Fatalf("controller %q, confirms %q, dialogs %q", r.ctl.calls, r.confirms, r.dialogs)
+	}
+	// Настоящий хост: openPanelAt — OpenPanelAt контроллера с той же целью (адрес с &go=<цель>).
+	cfg := &config.Config{}
+	cfg.Server.Listen = "127.0.0.1:18080"
+	var opened []string
+	h := &host{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), noDialog: true,
+		ctl: control.New(control.Options{Live: config.NewLive(cfg), Auth: control.NewAuth(nil, nil),
+			OpenURL: func(u string) error { opened = append(opened, u); return nil }})}
+	app := &trayApp{openPanel: h.openPanel, openPanelAt: h.openPanelAt, log: h.log}
+	app.handle(tray.Click{Action: tray.ActRuntimes})
+	app.handle(tray.Click{Action: tray.ActAddRuntime})
+	if len(opened) != 2 || !strings.HasSuffix(opened[0], "&go=runtimes") || !strings.HasSuffix(opened[1], "&go=add-runtime") ||
+		!strings.HasPrefix(opened[0], "http://127.0.0.1:18080/ui/#otp=") {
+		t.Fatalf("opened %q", opened)
 	}
 }

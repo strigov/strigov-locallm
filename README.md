@@ -10,14 +10,21 @@ Your laptops use them from anywhere — in [opencode](https://opencode.ai), [pi]
 **English** · [Русский](README.ru.md)
 
 ![Windows 11](https://img.shields.io/badge/host-Windows%2011-0078D4)
+![macOS](https://img.shields.io/badge/macOS-experimental-555555)
 ![NVIDIA](https://img.shields.io/badge/GPU-NVIDIA-76B900)
-![llama.cpp](https://img.shields.io/badge/engine-llama.cpp-8A2BE2)
+![llama.cpp](https://img.shields.io/badge/engine-llama.cpp%20%7C%20Strata-8A2BE2)
 ![Tailscale](https://img.shields.io/badge/network-Tailscale-242424)
-![version](https://img.shields.io/badge/version-0.2.4-informational)
+![version](https://img.shields.io/badge/version-0.4.0-informational)
 
 </div>
 
 ---
+
+## Prebuilt downloads
+
+[Download the latest release](https://github.com/strigov/strigov-locallm/releases/latest) · [Quick start](docs/portable.md#quick-start)
+
+Extract the Windows x64 ZIP and run `Start.cmd`. On Mac, choose Apple Silicon (arm64) or Intel (amd64) and run `Start.command`. The experimental macOS host supports llama.cpp and opens the web panel. Install the runtime and GGUF model separately. The guide below covers a full Windows installation with NVIDIA.
 
 ## Contents
 
@@ -44,7 +51,7 @@ Running a good language model needs a big graphics card. Your laptop probably do
 
 **locallm** is a small Windows program (`locallm-host.exe`) that turns that PC into a model server:
 
-- 🧠 **Runs one model at a time** in video memory, using [llama.cpp](https://github.com/ggml-org/llama.cpp).
+- 🧠 **Runs one model at a time** in video memory, using [llama.cpp](https://github.com/ggml-org/llama.cpp) or **Strata** (including multiple versions side by side).
 - 🔄 **Switches models by itself.** Ask for `gemma` while `qwen-coder` is loaded — the host unloads one, loads the other, and answers. Two models never fight for video memory.
 - 🌐 **Is reachable from your other computers** through [Tailscale](https://tailscale.com), a free private network. No ports opened to the internet.
 - 🔑 **Asks for a key.** Only computers that have your key can use it.
@@ -62,7 +69,7 @@ Running a good language model needs a big graphics card. Your laptop probably do
  │   key from               │ ──────────▶ │   loads / switches the model   │
  │   ~/.config/locallm/     │  private,   │              │                 │
  │   api-key                │  encrypted  │              ▼                 │
- └──────────────────────────┘             │ llama-server.exe (llama.cpp)   │
+ └──────────────────────────┘             │ llama-server / Strata          │
                                           │   one model in video memory    │
                                           └────────────────────────────────┘
 ```
@@ -73,7 +80,9 @@ A few words you will see below:
 |---|---|
 | **Host** | The Windows PC with the graphics card, and the `locallm-host.exe` program on it. |
 | **Client** | Any other computer (or app) that sends questions to the host. |
-| **Model** | A `.gguf` file with a language model, e.g. downloaded from [Hugging Face](https://huggingface.co/models?library=gguf). |
+| **Runtime** | An engine installation folder (`llama` for llama.cpp, or `strata` for Strata) registered in `models.yaml` with its own model folders. |
+| **Model** | A `.gguf` file (for `llama`) or a Strata run-config `.json` file (for `strata`). |
+| **Variant** | A named request alias of a model (e.g. `qwen4-ru-soft`) that attaches a `logit_bias` file without reloading the model. |
 | **VRAM** | Video memory on the graphics card. A model must fit into it. |
 | **Tailnet** | Your private Tailscale network: all your devices signed into the same Tailscale account. |
 | **API key** | A long random password the host creates for clients. |
@@ -149,28 +158,60 @@ You can copy a path from the File Explorer address bar. Pressing Enter with no a
 pwsh -File scripts\install.ps1 -LlamaDir 'D:\AI\llama' -ModelsDir 'D:\AI\models'
 ```
 
+All installer parameters (`scripts\install.ps1`):
+
+| Parameter | Meaning |
+|---|---|
+| `-LlamaDir` | Path to the `llama.cpp` folder containing `llama-server.exe` (or directly to the `.exe`). |
+| `-LlamaExe` | Full path to the llama.cpp executable (e.g. if it is not named `llama-server.exe`). |
+| `-ModelsDir` | Folder containing your `.gguf` model files. |
+| `-NoStart` | Build, install, and write missing config files without starting the host afterwards. |
+
 What happens:
 
 - the program is built and copied to `%LOCALAPPDATA%\Programs\locallm\`;
-- settings are created in `%LOCALAPPDATA%\locallm\`;
+- missing settings files are created in `%LOCALAPPDATA%\locallm\` (via `scripts\new-config.ps1`; existing files are never overwritten): on a fresh install it creates `locallm.yaml` and `models.yaml` **version 2** with the `llama` runtime; on an upgrade from an existing v1 `locallm.yaml` without `models.yaml`, it keeps `locallm.yaml` as is and writes a v1 `models.yaml` so your implicit `llama` runtime continues working without changes;
 - a **Start → locallm** shortcut appears;
 - a 🦙 **llama icon** appears next to the clock (if you don't see it, click the `˄` arrow), and the **web panel** opens in your browser.
 
-### Step 5. Add your models
+### Step 5. Add runtimes and models
 
 > The tray menu and the web panel speak English, Russian and Chinese. The first start picks the language of Windows; change it any time in the tray (🦙 → **Language**) or in the list at the top right of the panel. Below, buttons are named as in the English interface.
 
+#### Runtimes (llama.cpp and Strata)
+
+A **runtime** is an engine folder registered in `models.yaml` (`kind: llama` or `kind: strata`) along with its model folders (`models_dirs`). You can register multiple runtimes — including **two versions of Strata side by side** (for example `C:\Strata-QFN` and `C:\Strata-Q4`) — and switch models across any of them. Only one model runs in VRAM at a time.
+
+To add a runtime:
+
+1. Click the 🦙 tray icon → **Add runtime…** (or **Runtimes and folders…** → **Add runtime**).
+2. Enter the runtime folder path or click **Browse…** to pick it. The panel detects the runtime kind and version (e.g. Strata `0.1.75.2`) and lists its model folders.
+3. Click **Save**.
+
+> 🔐 **Why runtimes can only be changed on the PC:** adding or editing a runtime sets executable paths and local folder roots on the host PC. For security, changing `runtimes` (and calling `probe` / `browse`) is allowed **only** from a local session opened from the tray icon on the PC. If you open the panel from a laptop with the admin key, the **Runtimes** screen is read-only (remote `PUT` changing `runtimes` returns `403 local_session_required`), while adding/editing models, flags, profiles and variants still works remotely.
+
+> ⚠️ **Do not use Strata `.bat` launch scripts or standalone proxy scripts while the host manages models:**
+> - A model started manually with `strata launch` occupies VRAM outside the host's control, causing host model loads to fail (`strata launch --status`/`--stop` do not see host-managed processes either).
+> - Manual `strata launch` overwrites Strata's installation run-config (including `--max-context`). When you add a Strata model in the panel, the host pins `--max-context` in the model's `args` and builds an isolated derived `config.json` before every launch.
+> - The host handles client auth, model name aliasing, and `logit_bias` request variants directly.
+
+#### Models, profiles and variants
+
 In the web panel:
 
-1. Click **Find .gguf files and add a model**. You'll see every `.gguf` file in `C:\models\`.
-2. Click **Choose** next to a model. The editor opens with a suggested name, e.g. `qwen-coder`.
+1. Open **Models** → **Add model** (for `llama`) or select a Strata runtime and pick a run-config `.json`.
+2. Choose a model. The editor opens with a suggested name, e.g. `qwen-coder` or `qwen4`.
 3. *(Optional)* Change the name. **Clients will use exactly this name**, so keep it short: letters, digits, `.`, `_`, `-`.
-4. *(Optional)* Add flags, one per line. The most useful one is the context size: `-c` on one line and `32768` on the next.
+4. *(Optional)* Add flags, one per line (for `llama`, e.g. `-c` and `32768`; for `strata`, engine flag overrides such as `--max-context` `262144` or `--kv` `int8`).
 5. Click **Save**. The model is available immediately — no restart.
 
 Click **Load** next to it to test. The icon turns 🟡 yellow while loading and 🟢 green when ready.
 
-> **Profiles** are named variants of the same model with different flags, e.g. a `long` profile with a bigger context. A profile `long` on model `qwen-coder` appears to clients as a separate model `qwen-coder-long`.
+> **Profiles** are named variants of the same model with different flags, e.g. a `long` profile with a bigger context (`qwen-coder-long`) or `128k` / `400k` on `qwen4` (`qwen4-128k`, `qwen4-400k`). Switching between profiles reloads the model with the new flags.
+>
+> **Request variants** (`variants:` in `models.yaml`, e.g. `ru-soft` and `ru` on `qwen4`, visible to clients as `qwen4-ru-soft` and `qwen4-ru`) attach a `logit_bias` JSON file (`logit_bias_file`) per request **without reloading or restarting the model** (same process PID in VRAM, sub-second switching).
+>
+> **Cost / side effects of variants:** a full-ban list (such as `ban-cjk.json` forbidding all CJK tokens) can cause the model to think much longer (e.g. 2,000+ tokens instead of ~140) when prompted to produce forbidden characters, and increases request body size (up to a few MB). A soft-penalty list (such as `bias-soft-cyrillic.json` with biases −2.4 to −4.8) suppresses unwanted scripts while allowing code, tool calls, and explicit English/Chinese requests, with occasional minor quirks (all-caps Latin words or rare Cyrillic substitution inside Latin text).
 
 ### Step 6. Make the host visible to your other computers
 
@@ -264,6 +305,10 @@ You should see a list with the names of your models. Without the key you'd get `
 
 > 🔐 **Keep the key private.** Don't paste it in chats or commit it to git. To revoke it, delete `keys.txt` on the host and restart the host — a new key is generated, and you copy it to clients again.
 
+### Quick way: the “Clients” screen in the panel
+
+The web panel (from the tray on the PC, or from another computer with the administrator key) has a **“Clients”** screen. It shows ready settings for opencode and pi — with the host address, the real client key and every model — and lets you copy them or download them as `locallm-opencode.json` and `locallm-pi-auth.json`. It also says where to put them. The files contain the key: don't forward them. Below is how to set up the same by hand.
+
 ### opencode
 
 opencode doesn't know which models the host has, so you list them in its config. Each entry is a model **name exactly as in the host's panel**.
@@ -338,6 +383,8 @@ Then in pi:
 
 - **URL:** your host address **without** `/v1` — e.g. `http://my-pc.tail1234.ts.net:8080`
 - **API key:** paste from the clipboard
+
+If the key contains `$` or starts with `!`, `/login` will not work: pi reads such a key as a variable or a command. Put the entry into `~/.pi/agent/auth.json` instead — the ready file and steps are on the panel's “Clients” screen.
 
 <details>
 <summary>Alternative: environment variables instead of <code>/login</code></summary>
@@ -416,6 +463,8 @@ curl -s -X POST -H "Authorization: Bearer $KEY" $H/api/unload
 
 ## Everyday use
 
+In **Models**, search by model or runtime name and filter by status. The counter shows matching rows. The header shows GPU memory usage, active requests and queue length. In **Clients**, the key and file contents stay collapsed until you expand them. You can copy or download settings without revealing the key on screen.
+
 ### The tray icon 🦙
 
 The coloured dot in the bottom-right corner of the icon shows the state.
@@ -436,7 +485,9 @@ Hover over it to see the model, the number of active requests and VRAM use. Clic
 | **Abort requests and unload** | Abort answers in progress and unload right now |
 | **Pause** / **Resume** | While paused, clients get a "host paused" error and nothing is loaded. Pause survives restarts |
 | **Open panel** | Open the web panel (no key needed on the PC itself) |
-| **Open log** / **Open settings folder** | Open the log / the settings folder |
+| **Runtimes and folders…** | Open the web panel directly on the **Runtimes** screen (no key needed on the PC) |
+| **Add runtime…** | Open the **Add runtime** form in the web panel |
+| **Open log** / **Open settings folder** | Open `host.log` / the settings folder |
 | **Start when signing in to Windows** | Autostart on/off |
 | **Language** | English, Русский or 中文; the choice is remembered. The panel opened from the tray uses the same language |
 | **Exit** | Unload the model and exit |
@@ -513,7 +564,13 @@ You opened the panel by a short name or `100.x.y.z` address. Use the full `….t
 <details>
 <summary><b>The host doesn't start</b></summary>
 
-It shows a window with the error and the log path. The log is `%LOCALAPPDATA%\locallm\logs\host.log` (tray → **Open log**). Most often it's a typo in a settings file or another program on port 8080.
+It shows a window with the error and the log path. The log is `%LOCALAPPDATA%\locallm\logs\host.log` (tray → **Open log**); if the host could not even read its settings, the error is in a separate `host-fail-….log` file in the same folder — the window shows its path. Most often it's a typo in a settings file or another program on port 8080.
+</details>
+
+<details>
+<summary><b>Where is the Strata engine log?</b></summary>
+
+Strata engine logs are written per launch name to `<logging.dir>\strata-<key>.engine.log` (by default `%LOCALAPPDATA%\locallm\logs\strata-<key>.engine.log`, where `<key>` is `m-` plus lowercase UTF-8 hex bytes of the launch name; rotated to `.engine.log.1` when exceeding `logging.max_size_mib`). You don't have to compute `<key>` by hand: clicking **Log** next to a Strata model in the web panel displays the exact engine log file path below the output tail.
 </details>
 
 ---
@@ -530,6 +587,23 @@ pwsh -File scripts\install.ps1
 
 The script stops the running host, replaces the program and starts it again. Settings, models and keys stay as they are.
 
+**After updating llama.cpp or Strata:**
+
+New versions of `llama.cpp` or Strata may add flags or config keys that write files, start helper tools, or open network access. After updating an engine, check it in PowerShell:
+
+- **llama.cpp:** print the available flags and check whether any **new** flags appear that write or serve files, run tools/agents/MCP servers, download models over the network, or change ports/SSL/process lifetime (such as `--log-file`, `--path`, `--tools`, `--mcp-*`, `--hf-*`, `--rpc`). If you see new flags like that (or are unsure), send the output to the developer so the host can block them in the panel before you use the new version:
+
+```powershell
+& C:\llama\llama-server.exe --help
+```
+
+- **Strata:** inspect `serve\mcp.py` and `serve\server.py` inside `terminal\current\` (for each Strata folder you use, e.g. `C:\Strata-Q4`) to see which config keys they read in `hub_from_config`, `settings_from`, and server startup. The host strips keys that run programs (`before_load*`), start MCP servers (`mcp_servers`, `mcpServers`, `mcp`), set access/keys/CORS (`api_key`, `api_keys`, `telemetry_read_key`, `cors_origins`, `trusted_origins`, `allowed_hosts`, `strict_model`), or unload/save state (`idle_unload_s`, `lazy_load`, `min_free_vram_mib`, `slot_save_path`, `api_monitor`). If the output shows any **new** keys of that kind, send the command output to the developer before launching the updated Strata:
+
+```powershell
+Select-String -Path C:\Strata-Q4\terminal\current\serve\mcp.py, C:\Strata-Q4\terminal\current\serve\server.py -Pattern 'hub_from_config|settings_from|mcp|before_load|api_key|cors|trusted|allowed_hosts|idle_unload|lazy_load|min_free_vram|slot_save|api_monitor|strict_model'
+Select-String -Path C:\Strata-Q4\terminal\current\serve\mcp.py -Pattern 'def (hub_from_config|settings_from)' -Context 0,20
+```
+
 **Uninstall:**
 
 ```powershell
@@ -543,11 +617,12 @@ It stops the host and removes the program, the shortcut, autostart and the tailn
 
 ## Security
 
-- The host listens only on `127.0.0.1` — it is not visible on your home network or the internet by itself. Only Tailscale `serve` forwards it, and only inside your tailnet.
+- By default the host listens only on `127.0.0.1` — it is not visible on your home network or the internet by itself. Only Tailscale `serve` forwards it, and only inside your tailnet.
 - Traffic inside a tailnet is encrypted end‑to‑end by WireGuard, which is why client addresses are plain `http://`.
-- Every request except `/health` needs the API key. The panel needs a separate admin key (on the PC itself the tray opens it with a one‑time code).
-- Keys, request bodies and answers are never written to the host's log.
+- The client API requires a key except for `/health`. Remote panel access uses a separate admin key. The local launcher can open the panel with a one-time code.
+- After a failure, `host.log` may include the last lines of engine output. Verbose engine logs can contain prompts. Review logs before sharing them.
 - The panel refuses llama.cpp flags that could read or write files, run tools or reach the network. Such flags can only be added by editing `models.yaml` by hand on the PC.
+- Runtimes and their model folders (`runtimes` in `models.yaml`, `probe`, `browse`) can only be changed from a local session opened via the Windows tray or `Start.command` on Mac (`403 local_session_required` for remote sessions). For Strata, the host strips dangerous run-config keys (`before_load*`, `mcp_servers`, `mcpServers`, `mcp`, `api_key*`, `cors_origins`, `allowed_hosts`, etc.) when generating the derived config.
 
 ---
 
@@ -557,8 +632,14 @@ It stops the host and removes the program, the shortcut, autostart and the tailn
 - [`locallm.example.yaml`](locallm.example.yaml), [`models.example.yaml`](models.example.yaml) — annotated example settings.
 - [`docs/specs/`](docs/specs/) — design specs: how the host works and why (in Russian).
 
+### Building release archives
+
+With Go 1.26+ and Python 3.9+ installed, run `python scripts/release.py` in the repository root. It writes the Windows x64 ZIP, both macOS archives and `SHA256SUMS` to `bin/release/v<version>/`. The version comes from `VERSION`.
+
 ---
 
 ## License
 
 [MIT](LICENSE). The tray icon is from [Fluent UI Emoji](https://github.com/microsoft/fluentui-emoji) (MIT), see `internal/tray/assets/LICENSE-fluentui-emoji.txt`.
+
+Panel icons are from [Lucide](https://lucide.dev/). Their license is included in `internal/ui/static/index.html`.

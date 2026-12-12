@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"runtime"
 )
 
 // Probe — источник замера занятой видеопамяти.
@@ -22,12 +23,14 @@ type openers struct {
 	smi func(ctx context.Context) (Probe, error)
 }
 
-var system = openers{pdh: openPDH, smi: openNvidiaSMI}
-
 // Detect выбирает источник по vram.source (§8.1). "pdh" и "nvidia-smi" — только этот источник,
 // недоступность — ошибка (хост выходит с кодом 5). "auto" (и "") пробует PDH → nvidia-smi → none,
 // на каждый пропуск — warn с причиной. Выбранный источник пишется в журнал.
 func Detect(ctx context.Context, source string, log *slog.Logger) (Probe, error) {
+	// На Mac используется общая память. Не запускаем внешние пробы NVIDIA из PATH.
+	if runtime.GOOS == "darwin" && (source == "auto" || source == "") {
+		source = "none"
+	}
 	return detect(ctx, source, log, system)
 }
 

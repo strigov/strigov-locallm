@@ -32,7 +32,8 @@ func startSmall(t *testing.T) *scheduler.Upstream {
 	exe, model := hwtest.LlamaExe(t), hwtest.SmallModel(t)
 	hwtest.NoOrphans(t)
 	s := supervisor.New(hwtest.Config(t, exe, 8081), nil)
-	up, err := s.Start(context.Background(), config.Model{ID: "tiny", Path: model, Args: []string{"-c", "8192"}})
+	up, err := s.Start(context.Background(), config.Model{ID: "tiny", Path: model, Args: []string{"-c", "8192"},
+		RT: config.LlamaRuntimeSpec(exe, hwtest.DefaultArgs)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,13 +23,23 @@ type Config struct {
 	Swap       Swap
 	Vram       Vram
 	Logging    Logging
-	ModelsMode string     // ModeFile или ModeLegacy (§5.1 спецификации v2)
-	ModelsFile string     // абсолютный путь models.yaml (§5.2)
-	ModelsDirs []string   // канонические корни models_dirs (§5.2, PV1); недоступные пропущены
-	ModelsDoc  *ModelsDoc // документ моделей: строки до раскрытия %VAR% (§4.4)
-	ModelsETag string     // режим file: ETag прочитанного models_file ("absent" — файла не было); legacy — "". WithModels копирует его, новый ставит вызывающий после записи
-	Models     []Model    // развёрнутый каталог (§5.4) в порядке файла
-	Warnings   []string   // предупреждения загрузки (§5.2 v2); main пишет их в журнал строкой "config warning"
+	ModelsMode string   // ModeFile или ModeLegacy (§5.1 спецификации v2)
+	ModelsFile string   // абсолютный путь models.yaml (§5.2)
+	ModelsDirs []string // канонические корни models_dirs (§5.2, PV1); недоступные пропущены
+	// ModelsDirsSource — models_dirs как в locallm.yaml, без раскрытия %VAR% (переход на версию 2, §5.4 v3); ключа нет — nil.
+	ModelsDirsSource []string
+	ModelsDoc        *ModelsDoc // документ моделей: строки до раскрытия %VAR% (§4.4)
+	ModelsETag       string     // режим file: ETag прочитанного models_file ("absent" — файла не было); legacy — "". WithModels копирует его, новый ставит вызывающий после записи
+	Models           []Model    // развёрнутый каталог (§5.4) в порядке файла
+	Warnings         []string   // предупреждения загрузки (§5.2 v2); main пишет их в журнал строкой "config warning"
+	Runtimes         []Runtime  // рантаймы каталога в порядке документа (§4.3 v3); у версии 1 — неявный llama, если есть
+	DocVersion       int        // версия документа моделей: 1 или 2 (legacy и отсутствующий файл — 1)
+	// ModelWarnings — предупреждения имён запуска Strata (context_not_pinned, topology_unsupported,
+	// override_not_applied; ПР8), вычисленные при сборке каталога; nil — предупреждений нет.
+	ModelWarnings map[string][]string
+	// BiasLists — файлы списков смещений, прочитанные при сборке каталога, в порядке первого упоминания (§14 v3:
+	// строка журнала bias list loaded); содержимое файлов здесь не хранится.
+	BiasLists []BiasList
 }
 
 type Server struct {
@@ -42,12 +52,14 @@ type Server struct {
 
 type Llama struct {
 	ServerExe         string
+	ServerExeSource   string // как в locallm.yaml, без раскрытия %VAR% — для перехода на версию 2 (§5.4 v3)
 	Port              int
 	DefaultArgs       []string
 	DefaultArgsSource []string // как в locallm.yaml, без раскрытия %VAR% — для панели (PV4, §12.2 v2)
 	LoadTimeout       time.Duration
 	StopTimeout       time.Duration
 	LogLines          int
+	defaultArgsSet    bool // ключ default_args задан в locallm.yaml (предупреждение K4 у документа версии 2)
 }
 
 type Swap struct {
@@ -72,34 +84,53 @@ type Logging struct {
 }
 
 type Model struct {
-	ID            string   // имя для клиентов: "<base>" или "<base>-<profile>" (§5.4 спецификации v2)
-	Base          string   // ключ модели в файле
-	Profile       string   // "" — базовый вариант
-	Path          string   // после раскрытия %VAR%
-	Args          []string // args модели, затем args профиля; после раскрытия %VAR%
+	ID            string      // имя для клиентов: "<base>" или "<base>-<profile>" (§5.4 спецификации v2)
+	Base          string      // ключ модели в файле
+	Profile       string      // "" — базовый вариант
+	RT            RuntimeSpec // рантайм этого имени запуска (§4.4 v3); нулевой — литералы тестов: программа из Llama
+	Path          string      // после раскрытия %VAR%; llama: .gguf, strata: run-конфиг .json
+	Args          []string    // args модели, затем args профиля; после раскрытия %VAR%
 	ContextLength int
+	Vision        bool      // модель принимает картинки (§6.6 v3; только strata)
+	Variants      []Variant // варианты запроса этого имени запуска (§8 v3); nil — вариантов нет
+	// BiasFiles — пути файлов списков смещений вариантов (без содержимого): исходные файлы модели для проверки
+	// источников в Prepare (§6.2). В отличие от Variants, сохраняются в каталоге планировщика.
+	BiasFiles []string
 }
 
-// SameLaunch — совпадают ли Path и Args (§4.4 спецификации v2); основа restart_required (§6.8).
+// SourcePaths — пути исходных файлов модели (§6.2): run-конфиг Strata и файлы списков смещений (BiasFiles), без
+// повторов. Пути .gguf сюда не входят: их хост не трогает (NAS). Общий список для config и runtime (R6).
+func (m Model) SourcePaths() []string {
+	var out []string
+	add := func(p string) {
+		if p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if m.RT.Kind == KindStrata {
+		add(m.Path)
+	}
+	for _, p := range m.BiasFiles {
+		add(p)
+	}
+	return out
+}
+
+// SameLaunch — совпадают ли Path, Args и запускные поля RT: Kind, Dir, Exe, Argv0, DefaultArgs (§4.4 спецификации v2
+// и v3); основа restart_required (§6.8). RT.Available, RT.Problem и RT.ID не учитываются.
 func (m Model) SameLaunch(o Model) bool {
-	return m.Path == o.Path && slices.Equal(m.Args, o.Args)
+	return m.Path == o.Path && slices.Equal(m.Args, o.Args) && m.RT.Kind == o.RT.Kind && m.RT.Dir == o.RT.Dir &&
+		m.RT.Exe == o.RT.Exe && m.RT.Argv0 == o.RT.Argv0 && slices.Equal(m.RT.DefaultArgs, o.RT.DefaultArgs)
 }
 
 // Значения по умолчанию — таблица §5.2. Меняются только вместе со спецификацией.
 var defaultArgs = []string{"-ngl", "99", "-np", "1", "-fa", "on", "--cache-reuse", "256", "--no-webui"}
 
-const (
-	defaultListen       = "127.0.0.1:8080"
-	defaultKeysFile     = `%LOCALAPPDATA%\locallm\keys.txt`
-	defaultAdminKeyFile = `%LOCALAPPDATA%\locallm\admin-key.txt`
-	defaultStateFile    = `%LOCALAPPDATA%\locallm\state.json`
-	defaultLogDir       = `%LOCALAPPDATA%\locallm\logs`
-)
+// BuiltinDefaultArgs — копия встроенных аргументов llama-server (§5.2), которые применяет buildRuntime при
+// отсутствии default_args у рантайма llama в models.yaml версии 2.
+func BuiltinDefaultArgs() []string { return slices.Clone(defaultArgs) }
 
-// DefaultConfigPath — %LOCALAPPDATA%\locallm\locallm.yaml (§4.7).
-func DefaultConfigPath() string {
-	return filepath.Join(os.Getenv("LOCALAPPDATA"), "locallm", "locallm.yaml")
-}
+const defaultListen = "127.0.0.1:8080"
 
 // Load читает, раскрывает и проверяет конфиг и модели (§5.1 спецификации v2). Все нарушения возвращаются одной ошибкой.
 func Load(path string) (*Config, error) {
@@ -119,12 +150,12 @@ func load(path string, data []byte, readModels func(string) ([]byte, error)) (*C
 	}
 	c, models, errs := parse(abs, data)
 	if c != nil {
+		c.Path = path
 		errs = append(errs, loadModels(c, models, readModels)...)
 	}
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("config %s:\n%w", path, errors.Join(errs...))
 	}
-	c.Path = path
 	return c, nil
 }
 
@@ -146,15 +177,15 @@ func parse(abs string, data []byte) (*Config, *yaml.Node, []error) {
 	}
 	c := &Config{}
 	c.Server.Listen = strOr(raw.Server.Listen, defaultListen)
-	c.Server.APIKeysFile = expandField(&errs, "server.api_keys_file", strOr(raw.Server.APIKeysFile, defaultKeysFile))
-	c.Server.AdminKeyFile = expandField(&errs, "server.admin_key_file", strOr(raw.Server.AdminKeyFile, defaultAdminKeyFile))
+	c.Server.APIKeysFile = expandField(&errs, "server.api_keys_file", strOr(raw.Server.APIKeysFile, defaultFile("keys.txt")))
+	c.Server.AdminKeyFile = expandField(&errs, "server.admin_key_file", strOr(raw.Server.AdminKeyFile, defaultFile("admin-key.txt")))
 	c.Server.AdminHosts = raw.Server.AdminHosts
-	c.Server.StateFile = expandField(&errs, "server.state_file", strOr(raw.Server.StateFile, defaultStateFile))
-	c.Llama.ServerExe = expandField(&errs, "llama.server_exe", strOr(raw.Llama.ServerExe, ""))
+	c.Server.StateFile = expandField(&errs, "server.state_file", strOr(raw.Server.StateFile, defaultFile("state.json")))
+	c.Llama.ServerExeSource = strOr(raw.Llama.ServerExe, "")
+	c.Llama.defaultArgsSet = raw.Llama.DefaultArgs != nil
 	c.Llama.Port = intOr(raw.Llama.Port, 8081)
 	if raw.Llama.DefaultArgs != nil {
-		checkListLimits(&errs, "llama.default_args", *raw.Llama.DefaultArgs)
-		c.Llama.DefaultArgs = expandArgs(&errs, "llama.default_args", *raw.Llama.DefaultArgs)
+		c.Llama.DefaultArgs = append([]string{}, defaultArgs...) // раскрытые значения ставит applyLegacy
 		c.Llama.DefaultArgsSource = append([]string{}, *raw.Llama.DefaultArgs...)
 	} else {
 		c.Llama.DefaultArgs = append([]string{}, defaultArgs...)
@@ -174,7 +205,7 @@ func parse(abs string, data []byte) (*Config, *yaml.Node, []error) {
 	c.Swap.MaxQueue = intOr(raw.Swap.MaxQueue, 8)
 	c.Swap.FailedTTL = durOr(raw.Swap.FailedTTL, 120*time.Second)
 	c.Vram.Source = strOr(raw.Vram.Source, "auto")
-	c.Logging.Dir = expandField(&errs, "logging.dir", strOr(raw.Logging.Dir, defaultLogDir))
+	c.Logging.Dir = expandField(&errs, "logging.dir", strOr(raw.Logging.Dir, defaultFile("logs")))
 	c.Logging.Level = strOr(raw.Logging.Level, "info")
 	c.Logging.MaxSizeMiB = intOr(raw.Logging.MaxSizeMiB, 10)
 	c.Logging.MaxFiles = intOr(raw.Logging.MaxFiles, 5)
@@ -183,7 +214,9 @@ func parse(abs string, data []byte) (*Config, *yaml.Node, []error) {
 	} else {
 		c.ModelsFile = filepath.Join(filepath.Dir(abs), "models.yaml") // уже абсолютный, %VAR% не раскрывается
 	}
-	c.ModelsDirs = expandArgs(&errs, "models_dirs", raw.ModelsDirs)
+	if raw.ModelsDirs != nil {
+		c.ModelsDirsSource = slices.Clone(raw.ModelsDirs)
+	}
 
 	errs = append(errs, validate(c)...)
 	errs = append(errs, distinctFiles(abs, c)...)
@@ -209,11 +242,16 @@ func (c *Config) ModelIDs() []string {
 	return ids
 }
 
-// Argv — итоговая командная строка llama-server (§7.2 п. 2); её же показывает /models status.args.
+// Argv — итоговая командная строка llama-server (§7.2 п. 2): программа и default_args — из m.RT (§4.4 v3), у нулевого
+// RT (литералы тестов) — из Llama, как в v2. Только для моделей вида llama: у модели Strata не вызывается (ПР8, ПР11).
 func (c *Config) Argv(m Model) []string {
-	argv := make([]string, 0, 7+len(c.Llama.DefaultArgs)+len(m.Args))
-	argv = append(argv, c.Llama.ServerExe)
-	argv = append(argv, c.Llama.DefaultArgs...)
+	exe, def := c.Llama.ServerExe, c.Llama.DefaultArgs
+	if m.RT.Kind != "" {
+		exe, def = m.RT.Argv0, m.RT.DefaultArgs
+	}
+	argv := make([]string, 0, 7+len(def)+len(m.Args))
+	argv = append(argv, exe)
+	argv = append(argv, def...)
 	argv = append(argv, m.Args...)
 	return append(argv, "-m", m.Path, "--host", "127.0.0.1", "--port", strconv.Itoa(c.Llama.Port))
 }

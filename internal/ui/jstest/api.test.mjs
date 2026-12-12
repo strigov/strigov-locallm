@@ -139,6 +139,44 @@ test('401 на любом запросе стирает токен', async () =>
   assert.equal(api.token(), '');
 });
 
+test('поздний 401 и завершение выхода не стирают токен новой сессии', async () => {
+  for (const method of ['state', 'logout']) {
+    let finish;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    const api = createApi(fakeFetch(pending, json(200, { token: 'new' })), memoryStorage());
+    api.setToken('old');
+    const old = api[method]();
+    await api.login({ admin_key: 'k' });
+    if (method === 'state') {
+      finish(apiErr(401, 'invalid_admin_credentials'));
+      await assert.rejects(old, { status: 401 });
+    } else {
+      finish(new Response(null, { status: 204 }));
+      await old;
+    }
+    assert.equal(api.token(), 'new', method);
+  }
+});
+
+test('зависший опрос обрывается по таймауту и следующий запрос проходит', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const atHeaders of [true, false]) {
+    let calls = 0;
+    const api = createApi(async (_, { signal }) => {
+      if (++calls > 1) return json(200, { state: 'ready' });
+      const stalled = new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+      return atHeaders ? stalled : { ok: true, headers: new Headers(), json: () => stalled };
+    }, null);
+    api.setToken('tok');
+    const first = api.state();
+    await Promise.resolve();
+    t.mock.timers.tick(10000);
+    await assert.rejects(first, { status: 0, code: 'network_error' });
+    assert.equal(api.token(), 'tok');
+    assert.deepEqual(await api.state(), { state: 'ready' });
+  }
+});
+
 test('хранилище с ошибками — токен в памяти', async () => {
   const broken = {
     getItem() { throw new Error('denied'); },
@@ -168,4 +206,60 @@ test('только пять команд', async () => {
   await assert.rejects(api.command('migrate'), /unknown command/);
   await assert.rejects(api.command('session'), /unknown command/);
   assert.equal(f.calls.length, 2);
+});
+
+test('v3-engine-log-path', async () => {
+  // ПР10: путь журнала движка из X-Locallm-Engine-Log через decodeURIComponent, байт в байт.
+  const enc = 'C%3A%5C%D0%96%D1%83%D1%80%D0%BD%D0%B0%D0%BB%D1%8B%5Cstrata-m-71.engine.log';
+  const text = (body, headers = {}) => new Response(body, { status: 200,
+    headers: { 'Content-Type': 'text/plain; charset=utf-8', ...headers } });
+  const f = fakeFetch(text('tail 1\n', { 'X-Locallm-Engine-Log': enc }), text('tail 2\n'),
+    text('tail 3\n', { 'X-Locallm-Engine-Log': '%E2%28' }), text('plain\n'));
+  const api = createApi(f, memoryStorage());
+  const r = await api.logInfo('strata-m');
+  assert.deepEqual(Object.keys(r).sort(), ['engineLog', 'text']);
+  assert.equal(r.text, 'tail 1\n');
+  assert.equal(r.engineLog, 'C:\\Журналы\\strata-m-71.engine.log');
+  const want = Buffer.concat([Buffer.from('433a5c', 'hex'), Buffer.from('d096d183d180d0bdd0b0d0bbd18b', 'hex'),
+    Buffer.from('\\strata-m-71.engine.log', 'latin1')]);
+  assert.ok(Buffer.from(r.engineLog, 'utf8').equals(want), Buffer.from(r.engineLog, 'utf8').toString('hex'));
+  assert.deepEqual(await api.logInfo('llama a'), { text: 'tail 2\n', engineLog: '' });
+  assert.deepEqual(await api.logInfo('strata-m'), { text: 'tail 3\n', engineLog: '' });
+  assert.equal(await api.logs('strata-m'), 'plain\n'); // api.logs — строка, как раньше
+  assert.deepEqual(f.calls.map((c) => [c.init.method, c.url]), [
+    ['GET', '/api/admin/logs?model=strata-m&tail=200'], ['GET', '/api/admin/logs?model=llama%20a&tail=200'],
+    ['GET', '/api/admin/logs?model=strata-m&tail=200'], ['GET', '/api/admin/logs?model=strata-m&tail=200']]);
+});
+
+test('v3-probe-browse-scan', async () => {
+  const f = fakeFetch(json(200, { kind: 'strata' }), json(200, { path: 'C:\\Strata-Q4' }), json(200, { path: '' }),
+    json(200, { roots: [], files: [], runtimes: [] }), json(200, { roots: [], files: [] }));
+  const api = createApi(f, memoryStorage());
+  assert.deepEqual(await api.probe('C:\\Strata-Q4'), { kind: 'strata' });
+  assert.equal(await api.browse('C:\\'), 'C:\\Strata-Q4');
+  assert.equal(await api.browse(''), '');
+  await api.scan('s q');
+  await api.scan();
+  assert.deepEqual(f.calls.map((c) => [c.init.method, c.url, c.init.body]), [
+    ['POST', '/api/admin/runtimes/probe', '{"dir":"C:\\\\Strata-Q4"}'],
+    ['POST', '/api/admin/browse', '{"start":"C:\\\\"}'],
+    ['POST', '/api/admin/browse', '{}'],
+    ['GET', '/api/admin/scan?runtime=s%20q', undefined],
+    ['GET', '/api/admin/scan', undefined]]);
+});
+
+test('v3-client-settings-bad-body', async () => {
+  // Q5: испорченное тело успешного ответа настроек — фиксированная ошибка без текста парсера (в нём мог быть ключ).
+  for (const body of ['{"key":"secret-0123456789","models":[', '{"key":"secret-0123456789"} x']) {
+    const api = createApi(fakeFetch(new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } })), null);
+    const err = await api.clientSettings().then(() => null, (e) => e);
+    assert.ok(err instanceof ApiError, String(err));
+    assert.equal(err.code, 'bad_body');
+    assert.ok(!String(err.message).includes('secret') && !JSON.stringify(err.detail).includes('secret'), err.message);
+  }
+  // Ошибки хоста и сети — как раньше.
+  const e401 = await createApi(fakeFetch(apiErr(401, 'unauthorized')), null).clientSettings().then(() => null, (e) => e);
+  assert.equal(e401.status, 401);
+  const e0 = await createApi(fakeFetch(new Error('down')), null).clientSettings().then(() => null, (e) => e);
+  assert.equal(e0.status, 0);
 });

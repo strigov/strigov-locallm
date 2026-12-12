@@ -146,3 +146,19 @@ test('stop снимает таймер и отбрасывает поздний 
   assert.deepEqual(states, []);
   assert.equal(h.timers.size, 0);
 });
+
+test('401 после остановки не закрывает новую сессию', async () => {
+  const h = harness();
+  const d = deferred();
+  const events = [];
+  const p = new Poller({
+    fetchState: () => d.p, onState: () => events.push('state'), onError: () => events.push('error'),
+    onAuthLost: () => events.push('logout'), env: h.env,
+  });
+  p.start();
+  p.stop();
+  d.reject({ status: 401 });
+  await flush();
+  assert.deepEqual(events, []);
+  assert.equal(h.timers.size, 0);
+});

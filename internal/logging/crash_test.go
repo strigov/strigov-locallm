@@ -11,7 +11,7 @@ func TestOpenCrashFileCreatesDirAndAppends(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "logs")
 	p := filepath.Join(dir, "crash.log")
 	for _, s := range []string{"one\n", "two\n"} {
-		f, err := OpenCrashFile(dir, 100)
+		f, _, err := OpenCrashFile(dir, 100)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -38,7 +38,7 @@ func TestOpenCrashFileKeepsOneOldFile(t *testing.T) {
 	if err := os.WriteFile(old, []byte("older"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f, err := OpenCrashFile(dir, 100)
+	f, _, err := OpenCrashFile(dir, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestOpenCrashFileKeepsOneOldFile(t *testing.T) {
 	if err := os.WriteFile(p, big[:100], 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f, err = OpenCrashFile(dir, 100)
+	f, _, err = OpenCrashFile(dir, 100)
 	if err != nil {
 		t.Fatal(err)
 	}

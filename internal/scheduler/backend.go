@@ -23,6 +23,9 @@ type Backend interface {
 	Stop(ctx context.Context) error
 	// Status — мгновенный снимок процесса.
 	Status() BackendStatus
+	// SetCatalog — действующий каталог (Q17): планировщик передаёт его явно в New и после принятого Reconfigure;
+	// супервизор сверяет с исходными файлами всех его моделей назначения записи Prepare. Срез не изменяется.
+	SetCatalog(catalog []config.Model)
 }
 
 var ErrStopUnconfirmed = errors.New("llama-server did not exit after TerminateProcess")

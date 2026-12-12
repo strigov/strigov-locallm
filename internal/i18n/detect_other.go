@@ -2,5 +2,13 @@
 
 package i18n
 
-// Detect — вне Windows язык интерфейса не определяется: английский.
-func Detect() Lang { return EN }
+import "os"
+
+func Detect() Lang {
+	for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
+		if l, ok := Parse(os.Getenv(key)); ok {
+			return l
+		}
+	}
+	return EN
+}

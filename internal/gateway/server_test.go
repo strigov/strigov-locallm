@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -140,6 +141,86 @@ func TestNewHTTPServerSettings(t *testing.T) {
 	if hs.ReadHeaderTimeout != 10*time.Second || hs.IdleTimeout != 120*time.Second || hs.ReadTimeout != 0 ||
 		hs.WriteTimeout != 0 || hs.ErrorLog == nil || hs.Handler == nil || !hs.DisableGeneralOptionsHandler {
 		t.Fatalf("server %+v", hs)
+	}
+}
+
+func TestBodySizeLimitsBeforeRead(t *testing.T) {
+	s := &server{}
+	for _, tc := range []struct {
+		name  string
+		limit int64
+		read  func(http.ResponseWriter, *http.Request) bool
+	}{
+		{"client", maxBodyBytes, func(w http.ResponseWriter, r *http.Request) bool {
+			_, ok := s.readBody(w, r)
+			return ok
+		}},
+		{"admin", maxAdminBody, func(w http.ResponseWriter, r *http.Request) bool {
+			return s.adminBody(w, r, &struct{}{})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.NewReader("{}")
+			req := httptest.NewRequest(http.MethodPost, "/", body)
+			req.Header.Set("Content-Type", "application/json")
+			req.ContentLength = tc.limit + 1
+			rec := httptest.NewRecorder()
+			if tc.read(rec, req) || rec.Code != http.StatusRequestEntityTooLarge || body.Len() != 2 {
+				t.Fatalf("declared oversized body: status %d, unread %d bytes", rec.Code, body.Len())
+			}
+		})
+	}
+}
+
+func TestReadLimitedBodyChecksActualLength(t *testing.T) {
+	const limit = 4096
+	for _, declared := range []int64{-1, limit / 2, limit} {
+		for _, actual := range []int{limit, limit + 1} {
+			data := strings.Repeat("x", actual)
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(data))
+			req.ContentLength = declared
+			got, err := readLimitedBody(httptest.NewRecorder(), req, limit)
+			if actual == limit {
+				if err != nil || string(got) != data {
+					t.Fatalf("declared %d: body at limit: got %d bytes, err %v", declared, len(got), err)
+				}
+				continue
+			}
+			var mbe *http.MaxBytesError
+			if !errors.As(err, &mbe) || mbe.Limit != limit {
+				t.Fatalf("declared %d: body above limit: %v", declared, err)
+			}
+		}
+	}
+}
+
+func BenchmarkCheckPath(b *testing.B) {
+	for _, path := range []string{"/api/admin/state", "/v1/chat/completions", "/v1/custom%2Froute"} {
+		b.Run(path, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				hasDotSegment(path)
+			}
+		})
+	}
+}
+
+func BenchmarkReadBody(b *testing.B) {
+	for _, size := range []int{128, 64 << 10, 1 << 20} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			s := &server{}
+			data := strings.Repeat("x", size)
+			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			req.ContentLength = int64(size)
+			rec := httptest.NewRecorder()
+			b.ReportAllocs()
+			for b.Loop() {
+				req.Body = io.NopCloser(strings.NewReader(data))
+				if body, ok := s.readBody(rec, req); !ok || len(body) != size {
+					b.Fatal("read failed")
+				}
+			}
+		})
 	}
 }
 

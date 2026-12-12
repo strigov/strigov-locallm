@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,6 +60,13 @@ func TestCacheReadsFileOnce(t *testing.T) {
 	gate := make(chan struct{})
 	reads := countReads(c, gate)
 	paths := []string{p, strings.ToUpper(p), filepath.Join(filepath.Dir(p), ".", "M.GGUF")}
+	if runtime.GOOS != "windows" {
+		link := filepath.Join(t.TempDir(), "alias.gguf")
+		if err := os.Symlink(p, link); err != nil {
+			t.Fatal(err)
+		}
+		paths = []string{p, link, filepath.Dir(p) + "/./m.gguf"}
+	}
 	errs := make(chan error, 8)
 	var wg sync.WaitGroup
 	for i := range 8 {

@@ -192,6 +192,11 @@ func TestAdminPutRejectsPanelValues(t *testing.T) {
 		{"verbatim prefix", []config.DocModel{keep, b2, {ID: "c", Path: `\\?\` + filepath.Join(a.h.ModelsDir, "c.gguf")}}, "models[2].path", plain, ""},
 		{"file argument outside", []config.DocModel{keep, b2, a.model("c", "c.gguf", "--mmproj", filepath.Join(outside, "x.gguf"))}, "models[2].args[1]", "--mmproj: file is outside models_dirs", ""},
 	} {
+		for i := range c.models {
+			if c.models[i].ID == "c" { // после первого PUT файл версии 2: новая модель привязывается к llama (F2)
+				c.models[i].Runtime = "llama"
+			}
+		}
 		resp, body := a.put(etag, docJSON(t, c.models...))
 		e := wantError(t, resp, body, http.StatusUnprocessableEntity, "config_invalid", "invalid_request_error")
 		want := []any{map[string]any{"field": c.field, "message": c.msg}}

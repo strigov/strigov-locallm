@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/strigov/strigov-locallm/internal/config"
 )
 
 // ErrModelNotFound — модели нет в конфиге; оборачивается как fmt.Errorf("%w: %q", ErrModelNotFound, m).
@@ -58,6 +60,13 @@ type LoadFailedError struct {
 	Message  string
 	Cached   bool
 	RetryIn  time.Duration
+}
+
+// RuntimeUnavailable — отказ runtime_unavailable (ПР11, H36) как LoadFailedError: код выхода -1, сообщение собирает
+// failureMessage, как для отказа супервизора в startModel. Общий для POST /models/load и пути автомата.
+func RuntimeUnavailable(model, msg string) *LoadFailedError {
+	return &LoadFailedError{Model: model, ExitCode: config.RefusalExitCode,
+		Message: failureMessage(config.RefusalReason, []string{msg})}
 }
 
 func (e *LoadFailedError) Error() string {

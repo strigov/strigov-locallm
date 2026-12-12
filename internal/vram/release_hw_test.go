@@ -51,7 +51,7 @@ func TestS4ReleaseAfterTerminate(t *testing.T) {
 	var maxLoad, maxExit, maxRelease time.Duration
 	var maxResidual int64
 	for i, bm := range models {
-		m := config.Model{ID: fmt.Sprintf("big%d", i+1), Path: bm.Path, Args: bm.Args}
+		m := config.Model{ID: fmt.Sprintf("big%d", i+1), Path: bm.Path, Args: bm.Args, RT: config.LlamaRuntimeSpec(exe, hwtest.DefaultArgs)}
 		composite := strings.Contains(bm.Path, "-00001-of-")
 		for n := 1; n <= 5; n++ {
 			r, le := runCycle(t, ctx, cfg, probe, m)

@@ -1,7 +1,8 @@
-# locallm.example.yaml — пример общих настроек хоста v2 (спецификация v2 §5.1, §5.2).
+# locallm.example.yaml — пример общих настроек хоста v3 (спецификация v3 §5.1, §5.4).
 # Скопируйте в %LOCALAPPDATA%\locallm\locallm.yaml, а models.example.yaml — рядом, в models.yaml.
-# Этот файл читается только при старте: после правки перезапустите хост. Модели и профили — в models.yaml.
-# Значения таймаутов — по итогам замеров на реальном ПК (спайки S4 и S7).
+# Этот файл читается только при старте: после правки перезапустите хост.
+# Рантаймы (llama.cpp и Strata), папки моделей, модели, профили и варианты — в models.yaml.
+# Значения таймаутов — по итогам замеров на реальном ПК.
 server:
   listen: 127.0.0.1:8080
   api_keys_file: '%LOCALAPPDATA%\locallm\keys.txt'
@@ -10,9 +11,7 @@ server:
   # state_file: '%LOCALAPPDATA%\locallm\state.json'          # где хранится пауза
 
 llama:
-  server_exe: 'C:\llama\llama-server.exe'
-  port: 8081
-  default_args: ['-ngl', '99', '-np', '1', '-fa', 'on', '--cache-reuse', '256', '--no-webui']
+  port: 8081                  # внутренний порт 127.0.0.1, на котором хост запускает llama-server и сервер Strata
   load_timeout: 300s          # S4 2026-11-05: max(300s, 3 x max загрузки 1m0.26s = 3m1s) -> 300s
   stop_timeout: 15s           # S4 2026-11-05: max(5s, 3 x max выхода 4.75s)
   log_lines: 1000
@@ -36,4 +35,3 @@ logging:
   max_files: 5
 
 # models_file: '%LOCALAPPDATA%\locallm\models.yaml'   # по умолчанию — models.yaml в каталоге этого файла
-models_dirs: ['C:\models']    # откуда панель берёт файлы .gguf (поиск и проверка путей); только локальные диски, не больше 16

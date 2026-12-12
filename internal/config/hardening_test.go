@@ -1,3 +1,5 @@
+//go:build windows
+
 package config
 
 import (
@@ -174,7 +176,7 @@ func TestWithModelsFile(t *testing.T) {
 		n.ModelsDoc.Models[3].ID != "extra" || c.ModelsETag != applied {
 		t.Fatalf("config %+v", n)
 	}
-	if _, errs := c.WithModelsFile([]byte("version: 2\n"), true); len(errs) != 1 || errs[0].Field != "models_file" {
+	if _, errs := c.WithModelsFile([]byte("version: 3\n"), true); len(errs) != 1 || errs[0].Field != "models_file" {
 		t.Fatalf("bad file: %+v", errs)
 	}
 	c2 := *c
@@ -246,7 +248,7 @@ func TestCheckLimits(t *testing.T) {
 	for i := range 200 {
 		names.Models = append(names.Models, DocModel{ID: fmt.Sprint("m", i), Profiles: []DocProfile{{Name: "a"}, {Name: "b"}}})
 	}
-	if errs := CheckLimits(names); !reflect.DeepEqual(errs, []FieldError{{"models", "at most 512 client names (models and profiles together)"}}) {
+	if errs := CheckLimits(names); !reflect.DeepEqual(errs, []FieldError{{"models", "at most 512 client names (models, profiles and variants together)"}}) {
 		t.Fatalf("names: %+v", errs)
 	}
 }

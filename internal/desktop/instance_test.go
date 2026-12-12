@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"regexp"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,12 @@ func testInstanceName() string { return "locallm-test-" + strconv.FormatInt(time
 
 // §11.5: имя — "locallm-host-" и 16 hex SHA-256 пути в нижнем регистре после filepath.Clean.
 func TestInstanceName(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		if InstanceName("/tmp/Model") == InstanceName("/tmp/model") || InstanceName("/tmp/./Model") != InstanceName("/tmp/Model") {
+			t.Fatal("unexpected POSIX instance names")
+		}
+		return
+	}
 	a := InstanceName(`C:\Users\Me\AppData\Local\locallm\locallm.yaml`)
 	b := InstanceName(`c:\users\me\appdata\local\locallm\.\LOCALLM.yaml`)
 	c := InstanceName(`C:\Users\Me\AppData\Local\locallm\other.yaml`)

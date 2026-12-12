@@ -27,7 +27,7 @@ type autostarter interface {
 }
 
 // trayActor — источник команд трея (§13: actor=tray).
-var trayActor = control.Actor{Kind: control.KindTray}
+var trayActor = control.Actor{Kind: control.KindTray, Local: true}
 
 // trayApp — действия пунктов меню (§11.1). handle вызывается в своей горутине на каждый щелчок (§11.2): здесь можно
 // ждать окно подтверждения, контроллер и диск.
@@ -37,10 +37,12 @@ type trayApp struct {
 	confirm   func(text string) bool
 	dialog    func(text string)
 	openPanel func()
-	openLog   func() error
-	openDir   func() error
-	auto      autostarter
-	menu      interface {
+	// openPanelAt — панель с переходом на экран (§12.1 v3): Controller.OpenPanelAt с целью runtimes или add-runtime.
+	openPanelAt func(target string)
+	openLog     func() error
+	openDir     func() error
+	auto        autostarter
+	menu        interface {
 		SetAutostart(on bool)
 		SetLang(l i18n.Lang)
 	}
@@ -67,6 +69,10 @@ func (a *trayApp) handle(c tray.Click) {
 		_, err = a.ctl.Resume(trayActor)
 	case tray.ActPanel, tray.ActMore:
 		a.openPanel()
+	case tray.ActRuntimes:
+		a.openPanelAt("runtimes")
+	case tray.ActAddRuntime:
+		a.openPanelAt("add-runtime")
 	case tray.ActLog:
 		err = a.openLog()
 	case tray.ActFolder:

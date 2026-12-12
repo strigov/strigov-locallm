@@ -168,6 +168,10 @@ func (m *machine) handle(ev Event) bool {
 		st.Upstream, st.LastActivity = e.Upstream, m.now
 		if e.Upstream != nil {
 			st.PID = e.Upstream.PID
+			if e.Upstream.Kind == config.KindStrata {
+				st.Running.ContextLength = e.Upstream.ContextLength
+				st.Running.Vision = e.Upstream.Vision
+			}
 		}
 		delete(st.Failed, st.Current) // истёкшая метка
 		m.setPhase(PhaseReady, st.Current, st.Current)

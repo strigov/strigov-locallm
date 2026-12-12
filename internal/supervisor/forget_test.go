@@ -30,3 +30,25 @@ func TestSupervisorForgetLogs(t *testing.T) {
 		t.Fatal("a forgotten")
 	}
 }
+
+// Q17: LogsOf отдаёт вместе с хвостом имя буфера и вид процесса, писавшего его последним; "" — последняя
+// запускавшаяся модель, и после её выгрузки тоже.
+func TestSupervisorLogsOfKind(t *testing.T) {
+	s := New(&config.Config{Llama: config.Llama{LogLines: 100}}, nil)
+	s.bufs["f"] = newRingBuffer(100)
+	s.bufs["f"].Add("engine line")
+	s.bufs["f"].kind = config.KindStrata
+	s.bufs["a"] = newRingBuffer(100)
+	s.bufs["a"].kind = config.KindLlama
+	s.last = "f"
+	name, kind, lines, ok := s.LogsOf("", 10)
+	if !ok || name != "f" || kind != config.KindStrata || !reflect.DeepEqual(lines, []string{"engine line"}) {
+		t.Fatalf("LogsOf(\"\"): %q %q %q %v", name, kind, lines, ok)
+	}
+	if name, kind, _, ok := s.LogsOf("a", 10); !ok || name != "a" || kind != config.KindLlama {
+		t.Fatalf("LogsOf(a): %q %q %v", name, kind, ok)
+	}
+	if name, kind, _, ok := s.LogsOf("zzz", 10); ok || name != "zzz" || kind != "" {
+		t.Fatalf("LogsOf(zzz): %q %q %v", name, kind, ok)
+	}
+}

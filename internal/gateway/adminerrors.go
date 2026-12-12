@@ -83,9 +83,23 @@ func (s *server) adminError(model string, err error) *apiError {
 	case errors.Is(err, control.ErrIfMatchRequired):
 		return &apiError{Status: http.StatusPreconditionRequired, Code: "if_match_required", Type: "invalid_request_error",
 			Message: control.ErrIfMatchRequired.Error()}
+	case errors.Is(err, control.ErrRuntimeNotRecognized):
+		return &apiError{Status: http.StatusUnprocessableEntity, Code: "runtime_not_recognized", Type: "invalid_request_error",
+			Message: control.ErrRuntimeNotRecognized.Error()}
+	case errors.Is(err, control.ErrDialogOpen):
+		return conflict("dialog_open", control.ErrDialogOpen.Error())
+	case errors.Is(err, control.ErrLocalOnly):
+		return &apiError{Status: http.StatusForbidden, Code: "local_session_required", Type: "permission_error",
+			Message: control.ErrLocalOnly.Error()}
 	case errors.As(err, &we):
 		return &apiError{Status: http.StatusInternalServerError, Code: "config_write_failed", Type: "server_error",
 			Message: we.Error()}
 	}
 	return s.cmdError(model, err)
+}
+
+// errUnknownRuntime — 404: в каталоге нет рантайма id (GET /api/admin/scan?runtime=<id>).
+func errUnknownRuntime(id string) *apiError {
+	return &apiError{Status: http.StatusNotFound, Code: "not_found", Type: "invalid_request_error",
+		Message: fmt.Sprintf("runtime %q is not defined", clip100(id))}
 }

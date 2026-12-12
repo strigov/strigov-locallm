@@ -9,10 +9,40 @@
 <script type="module" src="app.js"></script>
 </head>
 <body>
-<div class="langbar"><select id="lang" aria-label="Language"></select></div>
+<!-- Lucide 0.468.0
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+-->
+<template id="icons">
+<svg aria-hidden="true" viewBox="0 0 24 24" data-name="load"><polygon points="6 3 20 12 6 21 6 3" /></svg>
+<svg aria-hidden="true" viewBox="0 0 24 24" data-name="unload"><rect width="18" height="18" x="3" y="3" rx="2" /></svg>
+<svg aria-hidden="true" viewBox="0 0 24 24" data-name="log"><path d="M15 12h-5" />  <path d="M15 8h-5" />  <path d="M19 17V5a2 2 0 0 0-2-2H4" />  <path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3" /></svg>
+<svg aria-hidden="true" viewBox="0 0 24 24" data-name="restart"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />  <path d="M21 3v5h-5" /></svg>
+<svg aria-hidden="true" viewBox="0 0 24 24" data-name="edit"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />  <path d="m15 5 4 4" /></svg>
+<svg aria-hidden="true" viewBox="0 0 24 24" data-name="delete"><path d="M3 6h18" />  <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />  <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />  <line x1="10" x2="10" y1="11" y2="17" />  <line x1="14" x2="14" y1="11" y2="17" /></svg>
+</template>
+<header class="top row">
+  <h1 class="brand"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />  <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />  <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></svg>locallm</h1>
+  <span id="version" class="muted"></span>
+  <select id="lang" aria-label="Language"></select>
+  <button id="logout-btn" type="button" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />  <polyline points="16 17 21 12 16 7" />  <line x1="21" x2="9" y1="12" y2="12" /></svg><span data-i18n="logout"></span></button>
+</header>
 
 <section id="login" class="card login" hidden>
-  <h1>locallm</h1>
+  <h2><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="16" r="1" />  <rect x="3" y="10" width="18" height="12" rx="2" />  <path d="M7 10V7a5 5 0 0 1 10 0v3" /></svg><span data-i18n="loginTitle"></span></h2>
   <label for="admin-key" data-i18n="adminKey">Ключ администратора</label>
   <input id="admin-key" type="password" autocomplete="current-password" spellcheck="false">
   <button id="login-btn" type="button" class="primary" data-i18n="login">Войти</button>
@@ -21,41 +51,145 @@
 </section>
 
 <main id="main" hidden>
-  <header id="bar" class="card bar" data-lamp="">
-    <h1 class="brand">locallm</h1>
+  <section id="bar" class="card bar" data-lamp="">
+    <div class="overview">
     <div class="status">
       <strong id="status-text"></strong>
       <span id="since-text" class="muted"></span>
-      <span id="vram-text" class="muted"></span>
+    </div>
+    <dl>
+      <div><dt><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 19v-3" />  <path d="M10 19v-3" />  <path d="M14 19v-3" />  <path d="M18 19v-3" />  <path d="M8 11V9" />  <path d="M16 11V9" />  <path d="M12 11V9" />  <path d="M2 15h20" />  <path d="M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.837V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.837Z" /></svg><span data-i18n="vram"></span></dt><dd id="vram-text"></dd></div>
+      <div><dt><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></svg><span data-i18n="inflight"></span></dt><dd id="inflight"></dd></div>
+      <div><dt><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 12h11" />  <path d="M10 18h11" />  <path d="M10 6h11" />  <path d="M4 10h2" />  <path d="M4 6h1v4" />  <path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1" /></svg><span data-i18n="queue"></span></dt><dd id="queue"></dd></div>
+    </dl>
     </div>
     <div class="actions">
-      <button id="pause-btn" type="button" data-i18n="pause">Пауза</button>
+      <button id="pause-btn" type="button" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="14" y="4" width="4" height="16" rx="1" />  <rect x="6" y="4" width="4" height="16" rx="1" /></svg><span id="pause-text" data-i18n="pause"></span></button>
       <label id="pause-force-label" class="inline"><input id="pause-force" type="checkbox"> <span data-i18n="pauseForce">прервать текущие ответы</span></label>
-      <button id="unload-btn" type="button" data-i18n="unload">Выгрузить</button>
-      <button id="force-btn" type="button" class="danger" data-i18n="forceUnload">Прервать и выгрузить</button>
-      <button id="logout-btn" type="button" data-i18n="logout">Выйти</button>
+      <button id="unload-btn" disabled type="button" data-i18n="unload">Выгрузить</button>
+      <button id="force-btn" disabled type="button" class="danger" data-i18n="forceUnload">Прервать и выгрузить</button>
     </div>
-    <p class="hint" data-i18n="unloadHint">«Выгрузить»: если клиенты продолжают слать запросы, модель загрузится снова; чтобы видеокарта осталась свободной — Пауза</p>
-  </header>
+    <p class="hint" data-i18n="unloadHint"></p>
+  </section>
 
   <div id="banners"></div>
-  <p id="message" class="message" role="status"></p>
+  <div id="notice" hidden><span id="message" role="status"></span><button id="dismiss" type="button" data-i18n="close"></button></div>
 
+  <nav class="tabs" role="tablist">
+    <button id="tab-models" type="button" role="tab" aria-selected="true" aria-controls="screen-models"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />  <path d="m3.3 7 8.7 5 8.7-5" />  <path d="M12 22V12" /></svg><span data-i18n="models"></span></button>
+    <button id="tab-runtimes" type="button" role="tab" aria-selected="false" aria-controls="screen-runtimes"><svg aria-hidden="true" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2" />  <rect width="6" height="6" x="9" y="9" rx="1" />  <path d="M15 2v2" />  <path d="M15 20v2" />  <path d="M2 15h2" />  <path d="M2 9h2" />  <path d="M20 15h2" />  <path d="M20 9h2" />  <path d="M9 2v2" />  <path d="M9 20v2" /></svg><span data-i18n="runtimes"></span></button>
+    <button id="tab-clients" type="button" role="tab" aria-selected="false" aria-controls="screen-clients"><svg aria-hidden="true" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2" />  <line x1="8" x2="16" y1="21" y2="21" />  <line x1="12" x2="12" y1="17" y2="21" /></svg><span data-i18n="clients"></span></button>
+  </nav>
+
+  <div id="screen-clients" hidden>
   <section class="card">
-    <h2 data-i18n="models">Модели</h2>
+    <h2 data-i18n="clients">Клиенты</h2>
+    <p class="note" data-i18n="clIntro">Настройки провайдера для opencode и pi на других компьютерах. Хост файлов не пишет: скопируйте текст или скачайте файл.</p>
+    <p class="note warn-text" data-i18n="clKeyWarn">В файле ключ клиента: не пересылайте его и не выкладывайте</p>
+    <p id="cl-state" class="note" role="status"></p>
+    <div class="inputs">
+    <div class="field">
+      <label for="cl-addr" data-i18n="clAddr">Адрес хоста</label>
+      <input id="cl-addr" type="text" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="cl-name" data-i18n="clName">Имя провайдера opencode</label>
+      <input id="cl-name" type="text" spellcheck="false" maxlength="64" aria-describedby="cl-name-error">
+      <p id="cl-name-error" class="error" role="alert"></p>
+    </div>
+    </div>
+    <h3>opencode</h3>
+    <details><summary data-i18n="preview"></summary><textarea id="cl-opencode" aria-label="opencode JSON" rows="12" readonly spellcheck="false"></textarea></details>
+    <div class="row"><button id="cl-oc-copy" type="button" data-i18n="clCopy">Скопировать</button><button id="cl-oc-download" type="button" data-i18n="clDownload">Скачать файл</button><button id="cl-oc-copy-block" type="button" data-i18n="clCopyBlock">Скопировать только блок провайдера</button></div>
+    <div class="row"><label for="cl-oc-os" data-i18n="clOS">Система</label><select id="cl-oc-os"></select></div>
+    <ol id="cl-oc-steps"></ol>
+    <div id="cl-oc-modelrow" class="row"><label for="cl-oc-model" data-i18n="clModel">Модель</label><select id="cl-oc-model"></select><code id="cl-oc-modelline"></code><button id="cl-oc-model-copy" type="button" data-i18n="clCopy">Скопировать</button></div>
+    <p class="note" data-i18n="clCheck">Проверка:</p>
+    <pre id="cl-oc-check"></pre>
+    <h3>pi</h3>
+    <details><summary data-i18n="preview"></summary><textarea id="cl-pi" aria-label="pi JSON" rows="8" readonly spellcheck="false"></textarea></details>
+    <div class="row"><button id="cl-pi-copy" type="button" data-i18n="clCopy">Скопировать</button><button id="cl-pi-download" type="button" data-i18n="clDownload">Скачать файл</button><button id="cl-pi-copy-entry" type="button" data-i18n="clCopyEntry">Скопировать только запись</button></div>
+    <div class="row"><label for="cl-pi-os" data-i18n="clOS">Система</label><select id="cl-pi-os"></select></div>
+    <ol id="cl-pi-steps"></ol>
+    <div id="cl-pi-login">
+      <div class="row"><code id="cl-pi-addr"></code><button id="cl-pi-addr-copy" type="button" data-i18n="clCopy">Скопировать</button></div>
+      <div class="row"><details><summary data-i18n="previewKey"></summary><code id="cl-pi-key"></code></details><button id="cl-pi-key-copy" type="button" data-i18n="clCopy">Скопировать</button></div>
+    </div>
+    <p class="note" data-i18n="clCheck">Проверка:</p>
+    <pre id="cl-pi-check"></pre>
+  </section>
+  </div>
+
+  <div id="screen-runtimes" hidden>
+  <section class="card">
+    <div class="row tools"><h2 data-i18n="runtimes"></h2><span id="runtimes-apply"></span><button id="rt-add" class="primary" type="button" data-i18n="rtAdd" hidden></button></div>
+    <p id="rt-readonly" class="note" data-i18n="rtReadOnly" hidden>Рантаймы и их папки меняются в панели, открытой из значка в трее на ПК</p>
     <div class="scroll">
       <table class="models">
-        <thead><tr><th data-i18n="colName">Имя</th><th data-i18n="colStatus">Статус</th><th data-i18n="colContext">Контекст</th><th data-i18n="colLabels">Метки</th><th data-i18n="colActions">Действия</th></tr></thead>
+        <thead><tr><th data-i18n="colName">Имя</th><th data-i18n="colKind">Вид</th><th data-i18n="colDir">Папка</th><th data-i18n="colVersion">Версия</th><th data-i18n="colState">Состояние</th><th data-i18n="colModelsDirs">Папки моделей</th><th data-i18n="colModels">Моделей</th><th data-i18n="colActions">Действия</th></tr></thead>
+        <tbody id="runtimes-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="rt-form" class="card" hidden>
+    <h2 id="rt-title" data-i18n="rtNew">Новый рантайм</h2>
+    <div class="field">
+      <label for="rt-dir" data-i18n="rtDir">Папка рантайма</label>
+      <div class="row"><input id="rt-dir" type="text" spellcheck="false" aria-describedby="rt-probe"><button id="rt-browse" type="button" data-i18n="browse" hidden>Обзор…</button></div>
+      <p id="rt-probe" class="note" role="status"></p>
+    </div>
+    <div class="field">
+      <label for="rt-id" data-i18n="rtId">Имя рантайма</label>
+      <input id="rt-id" type="text" spellcheck="false" maxlength="32">
+    </div>
+    <h3 data-i18n="rtModelsDirs">Папки моделей</h3>
+    <div id="rt-dirs"></div>
+    <p id="rt-dirs-default" class="note" hidden></p>
+    <button id="rt-add-dir" type="button" data-i18n="rtAddDir">Добавить папку</button>
+    <div id="rt-args-row" class="field" hidden>
+      <label for="rt-args" data-i18n="rtDefaultArgs">Общие флаги llama-server — один аргумент на строку</label>
+      <textarea id="rt-args" rows="4" spellcheck="false"></textarea>
+    </div>
+    <ul id="rt-errors" class="error"></ul>
+    <div class="row ed-buttons">
+      <button id="rt-save" type="button" class="primary" data-i18n="save">Сохранить</button>
+      <button id="rt-cancel" type="button" data-i18n="cancel">Отмена</button>
+    </div>
+  </section>
+  </div>
+
+  <div id="screen-models">
+  <section class="card">
+    <div class="row tools">
+      <h2><span data-i18n="models"></span> <span id="count" aria-live="polite"></span></h2>
+      <span id="models-apply"></span>
+      <button id="scan-btn" class="primary" type="button" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14" />  <path d="M12 5v14" /></svg><span data-i18n="scanBtn"></span></button>
+    </div>
+    <div class="row" id="filters" hidden>
+      <label><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" />  <path d="m21 21-4.3-4.3" /></svg><input type="search" id="search" aria-controls="models-body" autocomplete="off" spellcheck="false"></label>
+      <select id="filter" aria-labelledby="status-heading">
+        <option value="" data-i18n="all"></option>
+        <option value="loaded" data-i18n="st_loaded"></option>
+        <option value="loading" data-i18n="st_loading"></option>
+        <option value="unloaded" data-i18n="st_unloaded"></option>
+        <option value="failed" data-i18n="st_failed"></option>
+      </select>
+      <button type="button" id="reset" data-i18n="reset" hidden></button>
+    </div>
+    <p id="no-match" class="muted" data-i18n="noMatch" hidden></p>
+    <div class="scroll">
+      <table class="models">
+        <thead><tr><th data-i18n="colName">Имя</th><th id="status-heading" data-i18n="colStatus">Статус</th><th data-i18n="colContext">Контекст</th><th data-i18n="colLabels">Метки</th><th data-i18n="colActions">Действия</th></tr></thead>
         <tbody id="models-body"></tbody>
       </table>
     </div>
     <p id="models-empty" class="muted" hidden><span data-i18n="modelsEmpty">Моделей нет. Файл моделей:</span> <span id="models-file" class="mono"></span></p>
-    <button id="scan-btn" type="button" data-i18n="scanBtn">Найти .gguf и добавить модель</button>
   </section>
 
   <section id="scan" class="card" hidden>
-    <div class="row"><h2 data-i18n="scanTitle">Файлы .gguf</h2><button id="scan-close" type="button" data-i18n="close">Закрыть</button></div>
-    <p id="scan-status" class="muted"></p>
+    <div class="row"><h2 data-i18n="scanTitle"></h2><button id="scan-close" type="button" data-i18n="close">Закрыть</button></div>
+    <p role="status" id="scan-status" class="muted"></p>
     <div id="scan-list" class="scroll"></div>
     <ul id="scan-errors" class="error"></ul>
   </section>
@@ -63,23 +197,33 @@
   <section id="editor" class="card" hidden>
     <h2 id="ed-title" data-i18n="edModel">Модель</h2>
     <div class="field">
+      <label for="ed-rt" data-i18n="edRuntime">Рантайм</label>
+      <select id="ed-rt"></select>
+    </div>
+    <div class="field">
       <label for="ed-id" data-i18n="colName">Имя</label>
       <input id="ed-id" type="text" spellcheck="false" maxlength="64" aria-describedby="ed-id-err">
       <p id="ed-id-err" class="error"></p>
     </div>
     <div class="field">
-      <label for="ed-path" data-i18n="colFile">Файл</label>
+      <label id="ed-path-label" for="ed-path" data-i18n="colFile">Файл</label>
       <div class="row"><input id="ed-path" type="text" spellcheck="false" aria-describedby="ed-path-note ed-path-err"><button id="ed-pick" type="button" data-i18n="edPick">Выбрать из найденных</button></div>
       <p id="ed-path-note" class="note"></p>
       <p id="ed-path-err" class="error"></p>
+      <p id="ed-strata-info" class="note"></p>
+    </div>
+    <div id="ed-ctx-row" class="field" hidden>
+      <label for="ed-ctx" data-i18n="edContext">Контекст (--max-context)</label>
+      <input id="ed-ctx" type="text" inputmode="numeric" spellcheck="false">
     </div>
     <div id="ed-proj-row" class="field" hidden>
       <label for="ed-proj" data-i18n="edProj">Проектор (картинки)</label>
       <select id="ed-proj"></select>
     </div>
     <div class="field">
-      <label for="ed-args" data-i18n="edArgs">Флаги — один аргумент на строку</label>
-      <textarea id="ed-args" rows="6" spellcheck="false" aria-describedby="ed-args-note ed-args-err"></textarea>
+      <label id="ed-args-label" for="ed-args" data-i18n="edArgs">Флаги — один аргумент на строку</label>
+      <textarea id="ed-args" rows="6" spellcheck="false" aria-describedby="ed-args-hint ed-args-note ed-args-err"></textarea>
+      <p id="ed-args-hint" class="note"></p>
       <p id="ed-args-note" class="note"></p>
       <p id="ed-args-err" class="error"></p>
     </div>
@@ -87,8 +231,14 @@
     <h3 data-i18n="profiles">Профили</h3>
     <div id="ed-profiles"></div>
     <button id="ed-add-profile" type="button" data-i18n="addProfile">Добавить профиль</button>
-    <h3 data-i18n="defaultArgs">Общие флаги default_args (только чтение)</h3>
-    <pre id="ed-defaults" class="mono"></pre>
+    <h3 data-i18n="variants">Варианты</h3>
+    <p class="note" data-i18n="variantsHint">Вариант — та же модель, но часть токенов запрещена или приглушена списком. Переключение не перезагружает модель</p>
+    <div id="ed-variants"></div>
+    <button id="ed-add-variant" type="button" data-i18n="addVariant">Добавить вариант</button>
+    <div id="ed-defaults-box">
+      <h3 data-i18n="defaultArgs">Общие флаги default_args (только чтение)</h3>
+      <pre id="ed-defaults" class="mono"></pre>
+    </div>
     <ul id="ed-warnings" class="warnings"></ul>
     <ul id="ed-errors" class="error"></ul>
     <div class="row ed-buttons">
@@ -104,7 +254,9 @@
       <button id="log-close" type="button" data-i18n="close">Закрыть</button>
     </div>
     <pre id="log-text" class="mono log" tabindex="0" role="region" aria-labelledby="log-title"></pre>
+    <p id="log-engine-row" class="muted" hidden><span data-i18n="engineLog">Журнал движка Strata:</span> <span id="log-engine" class="mono"></span></p>
   </section>
+  </div>
 </main>
 </body>
 </html>

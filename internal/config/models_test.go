@@ -1,3 +1,5 @@
+//go:build windows
+
 package config
 
 import (
@@ -81,6 +83,10 @@ func TestFileModeProfilesExpandInOrder(t *testing.T) {
 		t.Fatalf("gemma path %q", c.Models[3].Path)
 	}
 	doc, errs := ParseModels([]byte(profilesYAML))
+	if doc != nil { // ParseModels не знает llama.server_exe: неявный рантайм ставит сборка конфига (ПР6)
+		doc.Implicit = &DocRuntime{ID: "llama", Kind: "llama", Dir: `%LOCALLM_TEST_DIR%`, Exe: "llama-server.exe",
+			DefaultArgs: &[]string{"-c", "4096"}}
+	}
 	if errs != nil || !reflect.DeepEqual(c.ModelsDoc, doc) || c.ModelsDoc.Models[0].Path != `%LOCALLM_TEST_DIR%\model.gguf` {
 		t.Fatalf("ModelsDoc %+v, errs %v", c.ModelsDoc, errs)
 	}
@@ -89,7 +95,7 @@ func TestFileModeProfilesExpandInOrder(t *testing.T) {
 // §5.3 спецификации v2: схема models.yaml.
 func TestParseModelsSchema(t *testing.T) {
 	doc, errs := ParseModels([]byte(profilesYAML))
-	want := &ModelsDoc{Models: []DocModel{
+	want := &ModelsDoc{Version: 1, Models: []DocModel{
 		{ID: "qwen", Path: `%LOCALLM_TEST_DIR%\model.gguf`, Args: []string{"-c", "32768"}, Profiles: []DocProfile{
 			{Name: "long", Args: []string{"-c", "65536", "-ctk", "q8_0"}}, {Name: "fast", Args: []string{"--draft-max", "8"}}}},
 		{ID: "gemma", Path: `%LOCALLM_TEST_DIR%\MODEL2.GGUF`},
@@ -99,7 +105,7 @@ func TestParseModelsSchema(t *testing.T) {
 		t.Fatalf("doc %+v errs %v", doc, errs)
 	}
 	for _, text := range []string{"version: 1\n", "version: 1\nmodels: {}\n", "version: 1\nmodels:\n"} {
-		if doc, errs := ParseModels([]byte(text)); errs != nil || !reflect.DeepEqual(doc, &ModelsDoc{}) {
+		if doc, errs := ParseModels([]byte(text)); errs != nil || !reflect.DeepEqual(doc, &ModelsDoc{Version: 1}) {
 			t.Errorf("%q: doc %+v errs %v", text, doc, errs)
 		}
 	}
@@ -107,9 +113,9 @@ func TestParseModelsSchema(t *testing.T) {
 		{"empty file", "", "version: required (write version: 1)"},
 		{"comments only", "# nothing\n", "version: required (write version: 1)"},
 		{"no version", "models: {}\n", "version: required (write version: 1)"},
-		{"version 2", "version: 2\n", "version (line 1): must be 1"},
-		{"version string", "version: '1'\n", "version (line 1): must be 1"},
-		{"version float", "version: 1.0\n", "version (line 1): must be 1"},
+		{"version 3", "version: 3\n", "version (line 1): must be 1 or 2"},
+		{"version string", "version: '1'\n", "version (line 1): must be 1 or 2"},
+		{"version float", "version: 1.0\n", "version (line 1): must be 1 or 2"},
 		{"not a mapping", "- 1\n", "line 1: must be a mapping with version and models"},
 		{"unknown top key", "version: 1\nmodel: {}\n", `line 2: unknown key "model"`},
 		{"duplicate top key", "version: 1\nversion: 1\n", `line 2: duplicate key "version"`},
@@ -241,7 +247,7 @@ func TestExplicitModelsFile(t *testing.T) {
 func TestFileModeErrorsNameTheFile(t *testing.T) {
 	testEnv(t)
 	for _, tc := range []struct{ models, want string }{
-		{"version: 2\n", "version (line 1): must be 1"},
+		{"version: 3\n", "version (line 1): must be 1 or 2"},
 		{"version: 1\nmodels:\n  tiny:\n    path: 'model.gguf'\n", `models.tiny.path: "model.gguf" must be an absolute path`},
 	} {
 		if _, err := loadFileMode(t, tc.models, ""); err == nil || !strings.Contains(err.Error(), `\models.yaml: `+tc.want) {
@@ -313,7 +319,7 @@ func TestCatalogLimits(t *testing.T) {
 		{"33 profiles", &ModelsDoc{Models: models(1, 33)}, &FieldError{"models[0].profiles", "at most 32 profiles"}},
 		{"512 client names", &ModelsDoc{Models: models(16, 31)}, nil},
 		{"513 client names", &ModelsDoc{Models: append(models(16, 31), DocModel{ID: "extra", Path: path})},
-			&FieldError{"models", "at most 512 client names (models and profiles together)"}},
+			&FieldError{"models", "at most 512 client names (models, profiles and variants together)"}},
 		{"256 arguments", &ModelsDoc{Models: []DocModel{{ID: "a", Path: path, Args: list(256)}}}, nil},
 		{"257 arguments", &ModelsDoc{Models: []DocModel{{ID: "a", Path: path, Args: list(257)}}}, &FieldError{"models[0].args", "at most 256 arguments"}},
 		{"257 profile arguments", &ModelsDoc{Models: []DocModel{{ID: "a", Path: path, Profiles: []DocProfile{{Name: "p", Args: list(257)}}}}},
@@ -418,10 +424,19 @@ func TestSameLaunch(t *testing.T) {
 		{Path: `C:\m\q.gguf`, Args: []string{"-c", "2"}},
 		{Path: `C:\m\q.gguf`, Args: []string{"1", "-c"}},
 		{Path: `C:\m\q.gguf`},
+		{Path: `C:\m\q.gguf`, Args: []string{"-c", "1"}, RT: RuntimeSpec{Kind: "llama"}},
+		{Path: `C:\m\q.gguf`, Args: []string{"-c", "1"}, RT: RuntimeSpec{Dir: `C:\l`}},
+		{Path: `C:\m\q.gguf`, Args: []string{"-c", "1"}, RT: RuntimeSpec{Exe: "x.exe"}},
+		{Path: `C:\m\q.gguf`, Args: []string{"-c", "1"}, RT: RuntimeSpec{Argv0: `C:\l\x.exe`}},
+		{Path: `C:\m\q.gguf`, Args: []string{"-c", "1"}, RT: RuntimeSpec{DefaultArgs: []string{"-ngl"}}},
 	} {
 		if a.SameLaunch(o) {
 			t.Errorf("%+v must differ", o)
 		}
+	}
+	// ID, доступность и причина рантайма запуск не меняют.
+	if !a.SameLaunch(Model{Path: `C:\m\q.gguf`, Args: []string{"-c", "1"}, RT: RuntimeSpec{ID: "l", Available: true, Problem: "p"}}) {
+		t.Fatal("RT.ID, RT.Available and RT.Problem must not change the launch")
 	}
 }
 

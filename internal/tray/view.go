@@ -34,15 +34,18 @@ type LoadItem struct {
 
 // MenuView — то, что показывает трей (§11.1).
 type MenuView struct {
-	Status    string
-	Icon      Color
-	Tooltip   string
-	CanLoad   bool
-	Load      []LoadItem
-	More      bool
-	CanUnload bool
-	CanForce  bool
-	Paused    bool
+	Status  string
+	Icon    Color
+	Tooltip string
+	CanLoad bool
+	Load    []LoadItem
+	// Unavailable — имена Load, рантайм которых недоступен по сборке каталога (§12.1 v3): пункт помечен «✗» и неактивен.
+	// nil — таких нет.
+	Unavailable map[string]bool
+	More        bool
+	CanUnload   bool
+	CanForce    bool
+	Paused      bool
 }
 
 // View — чистая функция §11.1: Snapshot, VRAM (vramMiB < 0 — неизвестна), время и язык → вид меню. Каталог — из
@@ -60,6 +63,14 @@ func View(snap *scheduler.Snapshot, vramMiB int64, now time.Time, lang i18n.Lang
 		if i == MaxLoadItems {
 			v.More = true
 			break
+		}
+		if m.RT.Kind != "" && !m.RT.Available { // описанный рантайм недоступен по сборке каталога (§5.2)
+			if v.Unavailable == nil {
+				v.Unavailable = map[string]bool{}
+			}
+			v.Unavailable[m.ID] = true
+			v.Load = append(v.Load, LoadItem{ID: m.ID, Title: "✗ " + m.ID + " — " + lang.T(i18n.MenuRuntimeUnavailable)})
+			continue
 		}
 		v.Load = append(v.Load, LoadItem{ID: m.ID, Title: mark(snap.ModelStatus(m.ID, now)) + m.ID})
 	}

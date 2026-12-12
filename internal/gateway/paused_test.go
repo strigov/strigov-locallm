@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -70,7 +71,7 @@ func TestForcedUnloadAnswers502Aborted(t *testing.T) {
 		t.Fatalf("v1: %v", e)
 	}
 	loadAndWait(t, st, "a")
-	resp, body = st.authed(http.MethodGet, "/props", "")
+	resp, body = st.authed(http.MethodGet, "/props?model=a", "")
 	if e := wantError(t, resp, body, http.StatusBadGateway, "upstream_error", "server_error"); e["message"] != aborted {
 		t.Fatalf("props: %v", e)
 	}
@@ -160,4 +161,36 @@ func TestLiveStoreDuringRequests(t *testing.T) {
 		seen[got]++
 	}
 	t.Logf("catalogs seen: %v", seen)
+}
+
+// F13 Q4: POST /models/load на паузе — 503 host_paused без проверки папки рантайма (Refusal не вызывается),
+// даже если рантайм имени был недоступен при сборке каталога.
+func TestModelsLoadPausedSkipsRefusal(t *testing.T) {
+	cfg := schedtest.Config("a", "b")
+	cfg.Models[1].RT = config.RuntimeSpec{ID: "st", Kind: config.KindStrata, Dir: `C:\Strata`, Problem: "folder does not exist"}
+	calls := 0
+	st := newStack(t, cfg, schedtest.New(), nil, func(s *server) {
+		s.refusal = func(rt config.RuntimeSpec) (string, bool) {
+			calls++
+			return fmt.Sprintf("runtime %q is not available: folder does not exist", rt.ID), true
+		}
+	})
+	if err := st.sched.Pause(false); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := st.authed(http.MethodPost, "/models/load", `{"model":"b"}`)
+	if e := wantError(t, resp, body, http.StatusServiceUnavailable, "host_paused", "server_error"); e["message"] != pausedMessage {
+		t.Fatalf("paused load: %v", e)
+	}
+	if calls != 0 {
+		t.Fatalf("runtime folder checked %d times on pause", calls)
+	}
+	if err := st.sched.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = st.authed(http.MethodPost, "/models/load", `{"model":"b"}`)
+	wantError(t, resp, body, http.StatusServiceUnavailable, "model_load_failed", "server_error")
+	if calls != 1 {
+		t.Fatalf("runtime folder checked %d times after resume, want 1", calls)
+	}
 }

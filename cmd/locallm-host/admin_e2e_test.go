@@ -151,3 +151,100 @@ func TestE2EPauseSurvivesRestart(t *testing.T) {
 		t.Fatalf("after resume: %d tokens", n)
 	}
 }
+
+// H31 (г), AC6: тот же PUT, что в TestE2EAdminPutNewModelAndSwap, к опорному документу версии 1 пишет models.yaml
+// версии 2 — один рантайм llama из прежнего llama.server_exe, у a, b, c — runtime: llama; каталог и командная строка c
+// после PUT те же и после повторного старта хоста с записанным файлом.
+func TestE2EAdminPutV2FormWritesVersion2(t *testing.T) {
+	dir := t.TempDir()
+	models := filepath.Join(dir, "models")
+	rec := filepath.Join(t.TempDir(), "record.jsonl")
+	exe := testutil.BuildFakeUpstream(t)
+	e := startServingWith(t, testConf{Dir: dir, DefaultModel: "a", ModelsMode: "file", ServerExe: exe,
+		Extra: "models_dirs: ['" + models + "']\n"}, "LOCALLM_FAKE_RECORD="+rec)
+	e.waitReady(t, "a")
+	testutil.StubFile(t, filepath.Join(models, "c.gguf"))
+	doc, err := json.Marshal(map[string]any{"models": []map[string]any{
+		{"id": "a", "path": filepath.Join(models, "a.gguf"), "args": []string{}},
+		{"id": "b", "path": filepath.Join(models, "b.gguf"), "args": []string{}},
+		{"id": "c", "path": filepath.Join(models, "c.gguf"), "args": []string{"--chunks", "5"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, body := e.admin(t, http.MethodGet, "/api/admin/models", "")
+	adminObject(t, resp, body, http.StatusOK)
+	resp, body = e.admin(t, http.MethodPut, "/api/admin/models", string(doc), "If-Match", resp.Header.Get("ETag"))
+	adminObject(t, resp, body, http.StatusOK)
+
+	d, errs := config.ParseModels([]byte(readFile(t, filepath.Join(dir, "models.yaml"))))
+	if errs != nil || d.Version != 2 || len(d.Runtimes) != 1 {
+		t.Fatalf("models.yaml %+v %v", d, errs)
+	}
+	if r := d.Runtimes[0]; r.ID != "llama" || r.Kind != "llama" || !strings.EqualFold(r.Dir, filepath.Dir(exe)) ||
+		!strings.EqualFold(r.Exe, filepath.Base(exe)) {
+		t.Fatalf("runtime %+v, want llama llama %s %s", r, filepath.Dir(exe), filepath.Base(exe))
+	}
+	var ids []string
+	for _, m := range d.Models {
+		ids = append(ids, m.ID)
+		if m.Runtime != "llama" {
+			t.Fatalf("model %s: runtime %q", m.ID, m.Runtime)
+		}
+	}
+	if slices.Sort(ids); !slices.Equal(ids, []string{"a", "b", "c"}) {
+		t.Fatalf("models %v", ids)
+	}
+
+	// каталог (GET /api/admin/models) и командная строка c после пересадки
+	catalog := func(e *e2eHost) map[string]any {
+		t.Helper()
+		resp, body := e.admin(t, http.MethodGet, "/api/admin/models", "")
+		v := adminObject(t, resp, body, http.StatusOK)
+		out := map[string]any{}
+		for _, m := range v["models"].([]any) {
+			mm := m.(map[string]any)
+			out[mm["id"].(string)] = []any{mm["runtime"], mm["path"], mm["args"]}
+		}
+		return out
+	}
+	lastArgs := func(e *e2eHost) []string {
+		t.Helper()
+		resp, body, err := e.call(http.MethodPost, "/api/swap", `{"model":"c"}`, e.key)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("swap to c: %v %v %s", err, resp, body)
+		}
+		r := records(t, rec)
+		if len(r) == 0 || !strings.EqualFold(r[len(r)-1].Exe, exe) {
+			t.Fatalf("launches %+v", r)
+		}
+		return r[len(r)-1].Args
+	}
+	cat := catalog(e)
+	want := map[string]any{
+		"a": []any{"llama", filepath.Join(models, "a.gguf"), []any{}},
+		"b": []any{"llama", filepath.Join(models, "b.gguf"), []any{}},
+		"c": []any{"llama", filepath.Join(models, "c.gguf"), []any{"--chunks", "5"}},
+	}
+	if !jsonEqual(cat, want) {
+		t.Fatalf("catalog after PUT %v", cat)
+	}
+	argsC := lastArgs(e)
+	if !slices.Contains(argsC, "--chunks") || !slices.Contains(argsC, filepath.Join(models, "c.gguf")) {
+		t.Fatalf("command line of c %q", argsC)
+	}
+	e = e.restart(t, "LOCALLM_FAKE_RECORD="+rec)
+	if got := catalog(e); !jsonEqual(got, cat) {
+		t.Fatalf("catalog after restart %v, after PUT %v", got, cat)
+	}
+	if got := lastArgs(e); !slices.Equal(got, argsC) {
+		t.Fatalf("command line of c after restart %q, after PUT %q", got, argsC)
+	}
+}
+
+// jsonEqual — равенство значений после JSON (map и срезы из разбора ответа).
+func jsonEqual(a, b any) bool {
+	x, err1 := json.Marshal(a)
+	y, err2 := json.Marshal(b)
+	return err1 == nil && err2 == nil && string(x) == string(y)
+}

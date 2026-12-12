@@ -10,10 +10,12 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/strigov/strigov-locallm/internal/config"
 	"github.com/strigov/strigov-locallm/internal/gateway"
 	"github.com/strigov/strigov-locallm/internal/scheduler"
+	"github.com/strigov/strigov-locallm/internal/supervisor"
 )
 
 // applyFaults — внедрение отказов и тестовые хуки для сквозных тестов. Файл собирается только с тегом e2efault;
@@ -26,8 +28,14 @@ import (
 //	LOCALLM_E2E_FAULT=job  — вход в Job Object «не удался» → код выхода 3;
 //	LOCALLM_E2E_FAULT=stop — Stop бэкенда сообщает ErrStopUnconfirmed и процесс не останавливает → код выхода 7,
 //	                          а живой llama-server (в тестах fakeupstream.exe) завершает Job Object при выходе хоста.
+//	LOCALLM_E2E_FAULT=tree — опрос job запуска супервизора всегда сообщает один активный процесс (§7.2 v3, J7 (г)):
+//	                          выход дерева не подтверждается, следующий Start — ErrStopUnconfirmed → код выхода 7.
 //
 // Любое другое значение (и пустое) ничего не меняет.
+//
+//	LOCALLM_E2E_AFTER_RECONFIGURE=<имя> — шов контроллера между шагами 8 и 9 PUT (H34 (б)): загрузка имени <имя>
+//	                          (пока она не принята автоматом) и ожидание до 30 с, пока процесс не запущен и не готов
+//	                          (Backend.Start завершён); запись файла и live.Store идут после этого.
 func applyFaults(s *sys) {
 	s.tray = nil
 	s.openURL = func(_ *slog.Logger, url string) error {
@@ -58,6 +66,23 @@ func applyFaults(s *sys) {
 			}()
 		}
 	}
+	if name := os.Getenv("LOCALLM_E2E_AFTER_RECONFIGURE"); name != "" {
+		s.afterReconfigure = func(sched *scheduler.Scheduler) func() {
+			done := false // шов вызывается под modelsMu контроллера: вызовы последовательны
+			return func() {
+				if done || sched.Load(name) != nil {
+					return // имени ещё нет в каталоге автомата
+				}
+				done = true
+				for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+					// Current ставится до Backend.Start: ждать готовности, иначе старт мог бы пройти после live.Store
+					if snap := sched.Snapshot(); snap.Current == name && snap.Phase == scheduler.PhaseReady {
+						return
+					}
+				}
+			}
+		}
+	}
 	switch os.Getenv("LOCALLM_E2E_FAULT") {
 	case "job":
 		s.enterJob = func() error { return errors.New("e2e fault: job object unavailable") }
@@ -66,6 +91,15 @@ func applyFaults(s *sys) {
 		s.backend = func(cfg *config.Config, log *slog.Logger) (scheduler.Backend, gateway.LogSource) {
 			b, logs := next(cfg, log)
 			return stopNeverConfirms{b}, logs
+		}
+	case "tree":
+		next := s.backend
+		s.backend = func(cfg *config.Config, log *slog.Logger) (scheduler.Backend, gateway.LogSource) {
+			b, logs := next(cfg, log)
+			if sup, ok := b.(*supervisor.Supervisor); ok {
+				sup.FaultTreeNeverEmpty()
+			}
+			return b, logs
 		}
 	}
 }

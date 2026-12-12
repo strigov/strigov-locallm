@@ -192,3 +192,60 @@ func TestViewLanguages(t *testing.T) {
 		t.Errorf("empty zh: %q", got)
 	}
 }
+
+// §12.1 v3: модель недоступного рантайма в «Загрузить ▸» помечена «✗» и неактивна; модель доступного рантайма и модель
+// без описания рантайма (нулевой RT литералов) — как раньше. Меню не отдаёт щелчок неактивного пункта.
+func TestUnavailableModelMarked(t *testing.T) {
+	down := config.RuntimeSpec{ID: "gone", Kind: config.KindStrata, Available: false, Problem: "folder does not exist"}
+	up := config.RuntimeSpec{ID: "llama", Kind: config.KindLlama, Available: true}
+	snap := &scheduler.Snapshot{Catalog: []config.Model{{ID: "a", RT: up}, {ID: "q", RT: down}, {ID: "z"}},
+		Running: config.Model{ID: "a"}, Phase: scheduler.PhaseReady, Current: "a"}
+	v := View(snap, -1, now, i18n.RU)
+	want := []LoadItem{{ID: "a", Title: "✓ a"}, {ID: "q", Title: "✗ q — рантайм недоступен"}, {ID: "z", Title: "z"}}
+	if !slices.Equal(v.Load, want) || len(v.Unavailable) != 1 || !v.Unavailable["q"] {
+		t.Fatalf("load items %+v, unavailable %v", v.Load, v.Unavailable)
+	}
+	if !v.CanLoad {
+		t.Fatal("the load submenu must stay enabled")
+	}
+	for _, l := range []struct {
+		lang i18n.Lang
+		want string
+	}{{i18n.EN, "✗ q — runtime unavailable"}, {i18n.ZH, "✗ q — 运行时不可用"}} {
+		if got := View(snap, -1, now, l.lang).Load[1].Title; got != l.want {
+			t.Fatalf("%s: %q", l.lang, got)
+		}
+	}
+	clicks := make(chan Click, 4)
+	d := newFakeDriver(t)
+	m := NewMenu(d, i18n.RU, func(c Click) { clicks <- c })
+	m.Apply(v)
+	load := d.top[2]
+	if it := d.item(func() *fakeItem { return load.sub[1] }); it.enabled || it.title != "✗ q — рантайм недоступен" {
+		t.Fatalf("unavailable item: %+v", it)
+	}
+	if it := d.item(func() *fakeItem { return load.sub[0] }); !it.enabled {
+		t.Fatal("available item disabled")
+	}
+	load.sub[1].ch <- struct{}{}
+	select {
+	case c := <-clicks:
+		t.Fatalf("disabled item clicked: %+v", c)
+	case <-time.After(100 * time.Millisecond):
+	}
+	// Рантайм вернулся после «Применить файл» — пункт снова активен и без пометки.
+	snap2 := &scheduler.Snapshot{Catalog: []config.Model{{ID: "a", RT: up}, {ID: "q", RT: up}, {ID: "z"}}}
+	m.Apply(View(snap2, -1, now, i18n.RU))
+	if it := d.item(func() *fakeItem { return load.sub[1] }); !it.enabled || it.title != "q" {
+		t.Fatalf("available again: %+v", it)
+	}
+	load.sub[1].ch <- struct{}{}
+	select {
+	case c := <-clicks:
+		if c != (Click{Action: ActLoad, Model: "q"}) {
+			t.Fatalf("click %+v", c)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no click")
+	}
+}

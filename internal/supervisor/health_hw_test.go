@@ -73,8 +73,9 @@ func TestS2FailuresShowCauseInTail(t *testing.T) {
 	exe := hwtest.LlamaExe(t)
 	hwtest.NoOrphans(t)
 	cases := map[string]config.Model{
-		"missing model file": {ID: "missing", Path: `C:\models\does-not-exist\nothing.gguf`},
-		"unknown flag":       {ID: "badflag", Path: hwtest.SmallModel(t), Args: []string{"--definitely-not-a-flag"}},
+		"missing model file": {ID: "missing", Path: `C:\models\does-not-exist\nothing.gguf`, RT: config.LlamaRuntimeSpec(exe, hwtest.DefaultArgs)},
+		"unknown flag": {ID: "badflag", Path: hwtest.SmallModel(t), Args: []string{"--definitely-not-a-flag"},
+			RT: config.LlamaRuntimeSpec(exe, hwtest.DefaultArgs)},
 	}
 	for name, m := range cases {
 		s := New(hwtest.Config(t, exe, 8081), nil)
@@ -94,7 +95,7 @@ func TestS2DefaultArgsAccepted(t *testing.T) {
 	s := New(hwtest.Config(t, exe, 8081), nil)
 	t.Cleanup(func() { _ = s.Stop(context.Background()) })
 	start := time.Now()
-	up, err := s.Start(context.Background(), config.Model{ID: "tiny", Path: model})
+	up, err := s.Start(context.Background(), config.Model{ID: "tiny", Path: model, RT: config.LlamaRuntimeSpec(exe, hwtest.DefaultArgs)})
 	if err != nil {
 		t.Fatalf("default_args rejected: %v", err)
 	}
@@ -116,7 +117,7 @@ func TestS2InheritedAPIKeyDoesNotEnableAuth(t *testing.T) {
 	t.Cleanup(func() { _ = s.Stop(context.Background()) })
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.Llama.LoadTimeout)
 	defer cancel()
-	up, err := s.Start(ctx, config.Model{ID: "tiny", Path: model})
+	up, err := s.Start(ctx, config.Model{ID: "tiny", Path: model, RT: config.LlamaRuntimeSpec(exe, hwtest.DefaultArgs)})
 	if err != nil {
 		t.Fatal(err)
 	}

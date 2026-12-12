@@ -92,6 +92,51 @@ func TestModelsView(t *testing.T) {
 	}
 }
 
+// Прерванная проверка второго файла не отнимает уже полученные сведения о первом.
+func TestModelsPreserveInfoOnCancellation(t *testing.T) {
+	r := newRig(t, defaultHost())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.ctl.headerGet = func(_ *gguf.Cache, _ context.Context, p string) (gguf.Info, error) {
+		if filepath.Base(p) == "b.gguf" {
+			cancel()
+			return gguf.Info{}, context.Canceled
+		}
+		return gguf.Info{Kind: "model", ContextTrain: 4096}, nil
+	}
+	v := r.ctl.Models(ctx)
+	a, b := v.Models[0], v.Models[1]
+	if a.Info == nil || a.Info.ContextTrain != 4096 || len(a.Warnings) != 1 || b.Info != nil || len(b.Warnings) != 0 {
+		t.Fatalf("models after cancellation: %+v", v.Models)
+	}
+}
+
+// Один путь проверяется один раз за запрос, даже если он общий для нескольких моделей.
+// Следующий запрос проверяет его заново, в том числе после ошибки чтения.
+func TestModelsReadEachHeaderOncePerRequest(t *testing.T) {
+	host := defaultHost()
+	host.Models = strings.Replace(twoModels, "b.gguf", "a.gguf", 1)
+	r := newRig(t, host)
+	var calls atomic.Int32
+	r.ctl.headerGet = func(_ *gguf.Cache, _ context.Context, _ string) (gguf.Info, error) {
+		if calls.Add(1) == 1 {
+			return gguf.Info{}, gguf.ErrTruncated
+		}
+		return gguf.Info{Kind: "model", ContextTrain: 4096}, nil
+	}
+	v := r.ctl.Models(context.Background())
+	for i, m := range v.Models {
+		if m.Info != nil || len(m.Warnings) != 1 || !strings.Contains(m.Warnings[0].Message, gguf.ErrTruncated.Error()) {
+			t.Fatalf("model %d: %+v", i, m)
+		}
+	}
+	v = r.ctl.Models(context.Background())
+	a, b := v.Models[0], v.Models[1]
+	if calls.Load() != 2 || a.Info == nil || b.Info == nil || len(a.Warnings) != 1 || len(b.Warnings) != 0 {
+		t.Fatalf("%d reads, second view: %+v", calls.Load(), v.Models)
+	}
+}
+
 // Файл на диске не проходит проверку — применённый документ и ошибки файла; legacy — без ETag.
 func TestModelsViewBrokenDisk(t *testing.T) {
 	r := newRig(t, defaultHost())
@@ -129,6 +174,37 @@ func TestScanUsedBy(t *testing.T) {
 	want := map[string][]string{"a.gguf": {"a", "b"}, "mmproj-a.gguf": {"a"}, "free.gguf": {}}
 	if !reflect.DeepEqual(used, want) {
 		t.Fatalf("used_by %v", used)
+	}
+}
+
+// Время поиска включает и сопоставление найденных файлов с каталогом.
+func TestScanElapsedIncludesUsedBy(t *testing.T) {
+	r := newRig(t, defaultHost())
+	r.ctl.scanner = gguf.NewScanner(gguf.NewCache(0), gguf.Limits{}, nil)
+	start := time.Now()
+	var elapsed atomic.Int64
+	r.ctl.now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
+	old := canonical
+	canonical = func(path string) (string, error) {
+		elapsed.Add(int64(time.Second))
+		return path, nil
+	}
+	t.Cleanup(func() { canonical = old })
+	if v := r.ctl.Scan(context.Background()); v.Elapsed != 2*time.Second {
+		t.Fatalf("elapsed %v, want 2 seconds for two model paths", v.Elapsed)
+	}
+}
+
+// Канонические пути уже включают регистр с диска. В каталоге с учётом регистра это два разных файла.
+func TestUsedByRespectsCanonicalCase(t *testing.T) {
+	old := canonical
+	canonical = func(path string) (string, error) { return path, nil }
+	t.Cleanup(func() { canonical = old })
+	const lower, upper = "C:\\models\\a.gguf", "C:\\models\\A.gguf"
+	cfg := &config.Config{Models: []config.Model{{Base: "one", Path: lower}, {Base: "two", Path: upper}}}
+	want := map[string][]string{lower: {"one"}, upper: {"two"}}
+	if got := usedBy(cfg); !reflect.DeepEqual(got, want) {
+		t.Fatalf("used_by = %v, want %v", got, want)
 	}
 }
 
@@ -228,5 +304,69 @@ func TestModelsViewDefaultArgsNotExpanded(t *testing.T) {
 	r.live.Store(cfg)
 	if got := r.ctl.Models(context.Background()).DefaultArgs; !reflect.DeepEqual(got, []string{"--hf-token", "%LOCALLM_TEST_SECRET%"}) {
 		t.Fatalf("view default_args %q", got)
+	}
+}
+
+// Q9: проверка папки рантайма зависла (недоступный UNC-путь llama) — ответ поиска всё равно не позже scanWait,
+// с ошибкой срока. Повторные вызовы ждут ту же проверку, пока она не завершится.
+func TestScanRuntimeCheckBounded(t *testing.T) {
+	r := newRig(t, defaultHost())
+	r.ctl.scanner = gguf.NewScanner(gguf.NewCache(0), gguf.Limits{}, nil)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	oldCheck, oldWait := runtimeCheck, scanWait
+	runtimeCheck = func(kind, dir, exe string, canon func(string) (string, error)) (bool, string) {
+		calls.Add(1)
+		<-release // kinds.Check без ctx завис в системном вызове
+		return false, "released"
+	}
+	scanWait = 50 * time.Millisecond
+	t.Cleanup(func() {
+		close(release)
+		runtimeCheck, scanWait = oldCheck, oldWait
+	})
+	for i := range 2 {
+		start := time.Now()
+		v := r.ctl.Scan(context.Background())
+		if d := time.Since(start); d > 5*time.Second {
+			t.Fatalf("call %d waited %v", i, d)
+		}
+		if !v.Truncated || len(v.Files) != 0 || len(v.Errors) == 0 || v.Errors[len(v.Errors)-1].Message != "scan did not finish in time" {
+			t.Fatalf("call %d: %+v", i, v)
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("started %d runtime checks, want one", n)
+	}
+}
+
+// Пока один путь недоступен, другой всё ещё можно проверить. После завершения проверки её ответ не кэшируется.
+func TestRuntimeCheckIndependentPaths(t *testing.T) {
+	r := newRig(t, defaultHost())
+	oldCheck := runtimeCheck
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		close(release)
+		runtimeCheck = oldCheck
+	})
+	var calls atomic.Int32
+	runtimeCheck = func(kind, dir, exe string, canon func(string) (string, error)) (bool, string) {
+		if dir == "slow" {
+			<-release
+			return false, "released"
+		}
+		return calls.Add(1) == 1, ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, _, checked := r.ctl.checkWithin(ctx, config.Runtime{Dir: "slow"}); checked {
+		t.Fatal("unexpected success on a blocked check")
+	}
+	fast, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	for _, want := range []bool{true, false} {
+		if ok, _, checked := r.ctl.checkWithin(fast, config.Runtime{Dir: "fast"}); !checked || ok != want {
+			t.Fatalf("checked=%v ok=%v, want checked and ok=%v", checked, ok, want)
+		}
 	}
 }

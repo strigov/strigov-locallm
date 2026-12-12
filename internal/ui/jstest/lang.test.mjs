@@ -90,3 +90,27 @@ test('логика панели на китайском', () => {
     assert.equal(errorText({ status: 429 }), '失败次数过多，请等待一分钟');
   });
 });
+
+// AC36: тексты v3 — экран и форма «Рантаймы», редактор модели Strata, варианты, баннеры, «Обзор…», журнал движка,
+// ошибки v3 — есть в каждом словаре и не пусты.
+const V3_KEYS = ['runtimes', 'rtAdd', 'rtReadOnly', 'colDir', 'colVersion', 'colState', 'colModelsDirs', 'colModels', 'rtAvailable',
+  'rtUnavailable', 'rtStale', 'rtFind', 'rtDeleteBlocked', 'browse', 'rtNew', 'rtTitle', 'rtDir', 'rtId', 'rtModelsDirs', 'rtAddDir',
+  'rtRemoveDir', 'rtDefaultArgs', 'rtFound', 'rtProbing', 'rtSaved', 'rtDeleted', 'rtConfirmDelete', 'kind_llama', 'kind_strata',
+  'edRuntime', 'edRunConfig', 'edStrataInfo', 'yes', 'no', 'edContext', 'edOverrides', 'edOverridesHint', 'variants',
+  'variantsHint', 'varName', 'varFile', 'varEntries', 'addVariant', 'deleteVariant', 'tagRuntime', 'tagRtUnavailable',
+  'bannerRtUnavailable', 'openRuntimes', 'engineLog', 'colConfig', 'colModelName', 'noConfigs', 'pickRuntime',
+  'err_dialog_open', 'err_local_session_required', 'err_runtime_not_recognized'];
+
+test('v3-lang-keys', () => {
+  for (const code of LANGS) {
+    const ks = keys(code);
+    withLang(code, () => {
+      for (const k of V3_KEYS) {
+        assert.ok(ks.includes(k), `${code}.${k}`);
+        assert.notEqual(t(k).trim(), '', `${code}.${k}`);
+      }
+    });
+  }
+  withLang('en', () => assert.equal(t('rtFound', 'Strata', '0.1.75.2', 1), 'Found: Strata 0.1.75.2, models: 1'));
+  withLang('ru', () => assert.equal(t('rtFound', 'Strata', '0.1.75.2', 1), 'Найдено: Strata 0.1.75.2, моделей: 1'));
+});

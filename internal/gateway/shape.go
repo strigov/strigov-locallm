@@ -12,18 +12,18 @@ type fieldPatch struct {
 // Поправки по итогам G7: TestG7ModelsMatchRouterMode печатает готовые литералы, если форма расходится.
 // Ключ — статус ("loaded", "loading", "unloaded", "failed") или "_top".
 var modelsShape = map[string]fieldPatch{
-	"loaded":   {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "created": 0, "meta": map[string]any{"ftype": "", "n_ctx": 0, "n_ctx_train": 0, "n_embd": 0, "n_params": 0, "n_vocab": 0, "size": 0, "vocab_type": 0}, "object": "", "owned_by": "", "source": "", "status.preset": "", "tags": []any{}}, drop: []string{"path"}},
-	"loading":  {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "created": 0, "object": "", "owned_by": "", "source": "", "status.preset": "", "tags": []any{}}, drop: []string{"path"}},
-	"unloaded": {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "created": 0, "object": "", "owned_by": "", "source": "", "status.preset": "", "tags": []any{}}, drop: []string{"path"}},
-	"failed":   {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "created": 0, "object": "", "owned_by": "", "source": "", "status.preset": "", "tags": []any{}}, drop: []string{"path"}},
+	"loaded":   {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "created": 0, "meta": map[string]any{"ftype": "", "n_ctx": 0, "n_ctx_train": 0, "n_embd": 0, "n_params": 0, "n_vocab": 0, "size": 0, "vocab_type": 0}, "object": "", "owned_by": "", "status.preset": "", "tags": []any{}}, drop: []string{"path"}},
+	"loading":  {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "created": 0, "object": "", "owned_by": "", "status.preset": "", "tags": []any{}}, drop: []string{"path"}},
+	"unloaded": {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "created": 0, "object": "", "owned_by": "", "status.preset": "", "tags": []any{}}, drop: []string{"path"}},
+	"failed":   {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "created": 0, "object": "", "owned_by": "", "status.preset": "", "tags": []any{}}, drop: []string{"path"}},
 	"_top":     {add: map[string]any{"object": ""}},
 }
 
 var v1ModelsShape = map[string]fieldPatch{
-	"loaded":   {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "meta": map[string]any{"ftype": "", "n_ctx": 0, "n_ctx_train": 0, "n_embd": 0, "n_params": 0, "n_vocab": 0, "size": 0, "vocab_type": 0}, "source": "", "status.preset": "", "tags": []any{}}, drop: []string{}},
-	"loading":  {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "source": "", "status.preset": "", "tags": []any{}}, drop: []string{}},
-	"unloaded": {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "source": "", "status.preset": "", "tags": []any{}}, drop: []string{}},
-	"failed":   {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "source": "", "status.preset": "", "tags": []any{}}, drop: []string{}},
+	"loaded":   {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "meta": map[string]any{"ftype": "", "n_ctx": 0, "n_ctx_train": 0, "n_embd": 0, "n_params": 0, "n_vocab": 0, "size": 0, "vocab_type": 0}, "status.preset": "", "tags": []any{}}, drop: []string{}},
+	"loading":  {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "status.preset": "", "tags": []any{}}, drop: []string{}},
+	"unloaded": {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "status.preset": "", "tags": []any{}}, drop: []string{}},
+	"failed":   {add: map[string]any{"aliases": []any{}, "architecture": map[string]any{"input_modalities": []any{}, "output_modalities": []any{}}, "can_remove": false, "status.preset": "", "tags": []any{}}, drop: []string{}},
 }
 
 // failedValue — status.value для логического failed (§9.4: ожидается "unloaded" + failed + exit_code, 02 §1.2).

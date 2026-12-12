@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-const maxTotal = 100 << 10 // §10.1: всего не больше 100 КиБ
+const maxTotal = 160 << 10 // §11 v3: всего не больше 160 КиБ (в v2 было 100)
 
 // forbidden — запретные выражения §10.1 и адреса со схемой (без CDN и внешних ресурсов): ищутся во всех файлах,
 // включая комментарии.
@@ -81,8 +81,15 @@ func TestTotalSize(t *testing.T) {
 	t.Logf("panel files: %d bytes", total)
 }
 
+// schemaURL — единственный разрешённый адрес со схемой: значение "$schema" в тексте конфига opencode (§10.8 v3), данные
+// для файла клиента, а не ресурс, который загружает панель (CSP §9.1 всё равно не пустит внешние адреса).
+const schemaURL = `'https://opencode.ai/config.json'`
+
 func TestNoForbiddenWords(t *testing.T) {
 	for name, text := range readAll(t) {
+		if name == "logic.js" {
+			text = strings.Replace(text, schemaURL, "", 1)
+		}
 		for _, re := range forbidden {
 			if m := re.FindString(text); m != "" {
 				t.Errorf("%s: forbidden %q", name, m)

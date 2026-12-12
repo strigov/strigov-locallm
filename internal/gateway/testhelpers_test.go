@@ -54,7 +54,9 @@ func newStack(t *testing.T, cfg *config.Config, b scheduler.Backend, logs LogSou
 }
 
 // newRealStack — шлюз над настоящим супервизором: «llama-server» — fakeupstream.exe на свободном порту,
-// модели a и b (заглушки *.gguf), args[id] — флаги fakeupstream для модели.
+// модели a и b (заглушки *.gguf), args[id] — флаги fakeupstream для модели. После mutate каждая модель получает RT от
+// config.LlamaRuntimeSpec(cfg.Llama.ServerExe, cfg.Llama.DefaultArgs): супервизор берёт программу только из m.RT
+// (§4.4 v3), командная строка прежняя.
 func newRealStack(t *testing.T, args map[string][]string, mutate func(*config.Config), opts ...stackOpt) (*stack, *supervisor.Supervisor) {
 	t.Helper()
 	cfg := schedtest.Config("a", "b")
@@ -72,6 +74,9 @@ func newRealStack(t *testing.T, args map[string][]string, mutate func(*config.Co
 	}
 	if mutate != nil {
 		mutate(cfg)
+	}
+	for i := range cfg.Models {
+		cfg.Models[i].RT = config.LlamaRuntimeSpec(cfg.Llama.ServerExe, cfg.Llama.DefaultArgs)
 	}
 	sup := supervisor.New(cfg, nil)
 	t.Cleanup(func() { _ = sup.Stop(context.Background()) }) // после остановки цикла: процесс не остаётся

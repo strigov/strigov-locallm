@@ -15,6 +15,7 @@ import (
 
 	"github.com/strigov/strigov-locallm/internal/config"
 	"github.com/strigov/strigov-locallm/internal/control"
+	rt "github.com/strigov/strigov-locallm/internal/runtime"
 	"github.com/strigov/strigov-locallm/internal/ui"
 )
 
@@ -39,18 +40,21 @@ func (s *server) adminRouteTable() map[string]map[string]adminHandler {
 	// POST /api/admin/session сюда не доходит: вход обрабатывается до Bearer (admin). Запись нужна для Allow.
 	login := func(w http.ResponseWriter, r *http.Request, _ control.Actor) { s.adminLogin(w, r) }
 	return map[string]map[string]adminHandler{
-		"/api/admin/session":        {http.MethodPost: login, http.MethodDelete: s.adminLogout},
-		"/api/admin/state":          {http.MethodGet: s.adminGetState},
-		"/api/admin/load":           {http.MethodPost: s.adminLoad},
-		"/api/admin/unload":         {http.MethodPost: s.adminUnload},
-		"/api/admin/restart":        {http.MethodPost: s.adminRestart},
-		"/api/admin/pause":          {http.MethodPost: s.adminPause},
-		"/api/admin/resume":         {http.MethodPost: s.adminResume},
-		"/api/admin/models":         {http.MethodGet: s.adminGetModels, http.MethodPut: s.adminPutModels},
-		"/api/admin/models/reload":  {http.MethodPost: s.adminReload},
-		"/api/admin/models/migrate": {http.MethodPost: s.adminMigrate},
-		"/api/admin/scan":           {http.MethodGet: s.adminScan},
-		"/api/admin/logs":           {http.MethodGet: s.adminLogs},
+		"/api/admin/session":         {http.MethodPost: login, http.MethodDelete: s.adminLogout},
+		"/api/admin/state":           {http.MethodGet: s.adminGetState},
+		"/api/admin/load":            {http.MethodPost: s.adminLoad},
+		"/api/admin/unload":          {http.MethodPost: s.adminUnload},
+		"/api/admin/restart":         {http.MethodPost: s.adminRestart},
+		"/api/admin/pause":           {http.MethodPost: s.adminPause},
+		"/api/admin/resume":          {http.MethodPost: s.adminResume},
+		"/api/admin/models":          {http.MethodGet: s.adminGetModels, http.MethodPut: s.adminPutModels},
+		"/api/admin/models/reload":   {http.MethodPost: s.adminReload},
+		"/api/admin/models/migrate":  {http.MethodPost: s.adminMigrate},
+		"/api/admin/scan":            {http.MethodGet: s.adminScan},
+		"/api/admin/logs":            {http.MethodGet: s.adminLogs},
+		"/api/admin/runtimes/probe":  {http.MethodPost: s.adminProbe},
+		"/api/admin/browse":          {http.MethodPost: s.adminBrowse},
+		"/api/admin/client-settings": {http.MethodGet: s.adminClientSettings},
 	}
 }
 
@@ -120,6 +124,11 @@ func (s *server) adminBody(w http.ResponseWriter, r *http.Request, v any) bool {
 		writeAPIError(w, errAdminBody("compressed bodies are not accepted"))
 		return false
 	}
+	if r.ContentLength > maxAdminBody {
+		writeAPIError(w, errAdminTooLarge())
+		return false
+	}
+	// Вход до проверки ключа: не резервируем память по одному Content-Length.
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAdminBody))
 	if err != nil {
 		var mbe *http.MaxBytesError
@@ -211,6 +220,21 @@ func (s *server) writeAccepted(w http.ResponseWriter) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "state": s.sched.Snapshot().Phase.String()})
 }
 
+// resolveAdminModel заменяет имя варианта именем запуска из live.Load().Resolve (§8.3 v3); неизвестное имя
+// остаётся как есть для проверки автоматом.
+func (s *server) resolveAdminModel(req string) (launch, variant string) {
+	if req == "" {
+		return "", ""
+	}
+	if m, v, ok := s.live.Load().Resolve(req); ok {
+		if v != nil {
+			return m.ID, v.Name
+		}
+		return m.ID, ""
+	}
+	return req, ""
+}
+
 // modelCommand — load и restart: поле model обязательно; имя попадает в журнал доступа только после успешной
 // команды (его проверил автомат).
 func (s *server) modelCommand(w http.ResponseWriter, r *http.Request, run func(model string) error) {
@@ -224,11 +248,13 @@ func (s *server) modelCommand(w http.ResponseWriter, r *http.Request, run func(m
 		writeAPIError(w, errAdminBody(`field "model" is required`))
 		return
 	}
-	if err := run(b.Model); err != nil {
+	launch, variant := s.resolveAdminModel(b.Model)
+	if err := run(launch); err != nil {
 		writeAPIError(w, s.adminError(b.Model, err))
 		return
 	}
 	noteModel(r, b.Model)
+	noteVariant(r, variant)
 	s.writeAccepted(w)
 }
 
@@ -249,12 +275,14 @@ func (s *server) adminUnload(w http.ResponseWriter, r *http.Request, a control.A
 	if !s.adminBody(w, r, &b) {
 		return
 	}
-	if err := s.ctl.Unload(a, b.Model, b.Force); err != nil {
+	launch, variant := s.resolveAdminModel(b.Model)
+	if err := s.ctl.Unload(a, launch, b.Force); err != nil {
 		writeAPIError(w, s.adminError(b.Model, err))
 		return
 	}
 	if b.Model != "" {
 		noteModel(r, b.Model)
+		noteVariant(r, variant)
 	}
 	s.writeAccepted(w)
 }
@@ -290,8 +318,12 @@ func (s *server) adminResume(w http.ResponseWriter, r *http.Request, a control.A
 }
 
 // adminGetModels — GET /api/admin/models: заголовок ETag — файла на диске (в режиме legacy его нет).
-func (s *server) adminGetModels(w http.ResponseWriter, r *http.Request, _ control.Actor) {
+func (s *server) adminGetModels(w http.ResponseWriter, r *http.Request, a control.Actor) {
 	v := s.ctl.Models(r.Context())
+	v.Local = a.Local // может ли эта сессия менять рантаймы (§10.2)
+	if !a.Local {
+		v.HideRevealed(s.ctl.Revealed()) // Q23: раскрытые значения %VAR% из llama.server_exe — только сессии с ПК
+	}
 	if v.ETag != "" {
 		w.Header().Set("ETag", v.ETag)
 	}
@@ -311,7 +343,8 @@ func (s *server) adminPutModels(w http.ResponseWriter, r *http.Request, a contro
 		return
 	}
 	var b struct {
-		Models *[]config.DocModel `json:"models"`
+		Runtimes json.RawMessage `json:"runtimes"` // ключ ищется до разбора в ModelsDoc (ПР5): нет ключа — nil
+		Models   *[]putModel     `json:"models"`
 	}
 	if !s.adminBody(w, r, &b) {
 		return
@@ -320,12 +353,82 @@ func (s *server) adminPutModels(w http.ResponseWriter, r *http.Request, a contro
 		writeAPIError(w, errAdminBody(`field "models" is required`))
 		return
 	}
-	res, err := s.ctl.PutModels(a, ifMatch, &config.ModelsDoc{Models: *b.Models})
+	doc := &config.ModelsDoc{Models: make([]config.DocModel, len(*b.Models))}
+	for i, m := range *b.Models {
+		vs, e := putVariants(i, m.Variants)
+		if e != nil {
+			writeAPIError(w, e)
+			return
+		}
+		m.DocModel.Variants = vs
+		doc.Models[i] = m.DocModel
+	}
+	if b.Runtimes != nil {
+		raw := bytes.TrimSpace(b.Runtimes)
+		if len(raw) == 0 || raw[0] != '[' { // null и не массив — 400, файл и ETag прежние
+			writeAPIError(w, errAdminBody("runtimes must be an array"))
+			return
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		var rts []config.DocRuntime
+		if err := dec.Decode(&rts); err != nil {
+			writeAPIError(w, errAdminBody(jsonDetail(err)))
+			return
+		}
+		doc.Runtimes, doc.RuntimesSet = rts, true
+	}
+	res, err := s.ctl.PutModels(a, ifMatch, doc)
 	if err != nil {
 		writeAPIError(w, s.adminError("", err))
 		return
 	}
 	writeSaved(w, res)
+}
+
+// putModel — модель тела PUT: поля config.DocModel, variants — сырое значение (ключ ищется в теле, как runtimes: нет
+// ключа — nil, "variants": null — ошибка). Поле Variants верхнего уровня перекрывает поле встроенной DocModel с тем же
+// тегом. Неизвестные поля модели отвергает строгий разбор тела.
+type putModel struct {
+	config.DocModel
+	Variants json.RawMessage `json:"variants"`
+}
+
+// putVariants — варианты модели i тела PUT (§10.3, F3): ключа нет или [] — вариантов нет (документ целиком); null и не
+// массив — 400 с полем models[i].variants; у варианта только name и logit_bias_file. Значения в текст не попадают.
+// Элементы разбираются по одному: номер элемента в поле ошибки — из цикла (UnmarshalTypeError.Field в Go 1.26 его
+// не содержит).
+func putVariants(i int, raw json.RawMessage) ([]config.DocVariant, *apiError) {
+	if raw == nil {
+		return nil, nil
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '[' {
+		return nil, errAdminBody(fmt.Sprintf("models[%d].variants must be an array", i))
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, errAdminBody("malformed JSON")
+	}
+	var vs []config.DocVariant
+	for j, item := range items {
+		dec := json.NewDecoder(bytes.NewReader(item))
+		dec.DisallowUnknownFields()
+		var v config.DocVariant
+		if err := dec.Decode(&v); err != nil {
+			var te *json.UnmarshalTypeError
+			if errors.As(err, &te) {
+				field := fmt.Sprintf("models[%d].variants[%d]", i, j)
+				if te.Field != "" {
+					field += "." + te.Field
+				}
+				return nil, errAdminBody(fmt.Sprintf("field %q has the wrong type", clip100(field)))
+			}
+			return nil, errAdminBody(jsonDetail(err))
+		}
+		vs = append(vs, v)
+	}
+	return vs, nil
 }
 
 // adminReload — POST /api/admin/models/reload («Применить файл»).
@@ -363,10 +466,108 @@ func (s *server) adminMigrate(w http.ResponseWriter, r *http.Request, a control.
 	writeJSON(w, http.StatusOK, map[string]any{"models_file": res.ModelsFile, "backup": res.Backup})
 }
 
-// adminScan — GET /api/admin/scan (§8.2, §9.5 v2).
-func (s *server) adminScan(w http.ResponseWriter, r *http.Request, _ control.Actor) {
-	writeJSON(w, http.StatusOK, scanJSON(s.ctl.Scan(r.Context())))
+// adminScan — GET /api/admin/scan (§8.2, §9.5 v2): без параметра — по всем рантаймам, ?runtime=<id> — по папкам
+// моделей одного рантайма (§9 v3); неизвестное имя — 404.
+func (s *server) adminScan(w http.ResponseWriter, r *http.Request, a control.Actor) {
+	q := r.URL.Query()
+	var v control.ScanView
+	if !q.Has("runtime") {
+		v = s.ctl.Scan(r.Context())
+	} else {
+		id := q.Get("runtime")
+		var ok bool
+		if v, ok = s.ctl.ScanRuntime(r.Context(), id); !ok {
+			writeAPIError(w, errUnknownRuntime(id))
+			return
+		}
+	}
+	if !a.Local {
+		v.HideRevealed(s.ctl.Revealed()) // Q23: тексты ошибок без раскрытых %VAR% из llama.server_exe
+	}
+	writeJSON(w, http.StatusOK, scanJSON(v))
 }
 
-// adminLogs — GET /api/admin/logs: как /api/logs, имена из текущего каталога.
-func (s *server) adminLogs(w http.ResponseWriter, r *http.Request, _ control.Actor) { s.apiLogs(w, r) }
+// adminProbe — POST /api/admin/runtimes/probe (§10.4): только сессия с ПК.
+func (s *server) adminProbe(w http.ResponseWriter, r *http.Request, a control.Actor) {
+	var b struct {
+		Dir string `json:"dir"`
+	}
+	if !s.adminBody(w, r, &b) {
+		return
+	}
+	v, err := s.ctl.ProbeRuntime(a, b.Dir)
+	if err != nil {
+		writeAPIError(w, s.adminError("", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"kind": v.Kind, "dir": v.Dir, "version": v.Version, "available": v.Available,
+		"problem": v.Problem, "suggested_id": v.SuggestedID, "models_dirs": v.ModelsDirs, "found": v.Found,
+		"already": v.Already})
+}
+
+// adminBrowse — POST /api/admin/browse (§10.5): системный диалог выбора папки на ПК, только сессия с ПК (проверка — до
+// открытия окна). Ответ — {"path"}, отмена — {"path": ""}; второй запрос при открытом диалоге — 409 dialog_open.
+// Клиент оборвал запрос — контекст запроса закрывает окно, ответ не пишется.
+func (s *server) adminBrowse(w http.ResponseWriter, r *http.Request, a control.Actor) {
+	// Та же проверка есть в Controller.BrowseFolder; здесь она стоит до разбора тела, чтобы сессия не с ПК всегда
+	// получала 403 local_session_required, а не 400 за тело: маршрут ей недоступен при любом теле запроса.
+	if !a.Local {
+		writeAPIError(w, s.adminError("", control.ErrLocalOnly))
+		return
+	}
+	var b struct {
+		Start string `json:"start"`
+	}
+	if !s.adminBody(w, r, &b) {
+		return
+	}
+	path, err := s.ctl.BrowseFolder(r.Context(), a, b.Start)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return // клиента уже нет
+		}
+		writeAPIError(w, s.adminError("", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": path})
+}
+
+// adminLogs — GET /api/admin/logs: как /api/logs, имена из текущего каталога. У имени запуска модели Strata —
+// заголовок X-Locallm-Engine-Log с путём журнала движка (ПР10); клиентский /api/logs его не ставит.
+func (s *server) adminLogs(w http.ResponseWriter, r *http.Request, _ control.Actor) {
+	model, ok := s.logsModel(w, r)
+	if !ok {
+		return
+	}
+	// имя и вид — от источника вывода вместе с хвостом: без ?model= после выгрузки это последняя запускавшаяся
+	// модель (Q17); вид — процесса, писавшего буфер (перепривязка без перезапуска — прежний, Q8). Источник вида не
+	// знает (буфера нет) — вид имени по каталогу.
+	name, kind, lines := s.logTail(r, model)
+	if kind == "" && name != "" {
+		if m, known := s.live.Load().Model(name); known {
+			kind = m.RT.Kind
+		}
+	}
+	if kind == config.KindStrata && name != "" {
+		w.Header().Set("X-Locallm-Engine-Log", pctEncode(rt.EngineLogPath(rt.HostFrom(s.cfg), name)))
+	}
+	writeLogLines(w, lines)
+}
+
+// pctEncode — обратимая запись для заголовка (ПР10): каждый байт UTF-8 вне A-Za-z0-9-._~ — %XX заглавными цифрами.
+// Не url.QueryEscape: тот пишет пробел как "+", а decodeURIComponent панели "+" не декодирует.
+func pctEncode(s string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hexDigits[c>>4])
+		b.WriteByte(hexDigits[c&15])
+	}
+	return b.String()
+}

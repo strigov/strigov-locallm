@@ -333,14 +333,15 @@ func TestModelsBodyValues(t *testing.T) {
 	}
 }
 
-// F2-D6: поле есть в эталонах, поэтому остаётся, но argv клиенту не уходит ни в одном статусе, с поправками формы.
+// F2-D6 + §8.4 v3: status.args содержит только ["--ctx-size", "<N>"] (при ContextLength > 0); прочий argv клиенту не уходит.
 func TestModelsHideArgv(t *testing.T) {
 	_, s1, s2 := shapeStack(t)
+	want := []any{"--ctx-size", "4096"}
 	for _, snap := range []map[bool]map[string]any{s1, s2} {
 		for _, v1 := range []bool{false, true} {
 			for _, it := range items(snap[v1]) {
-				if raw, ok := statusOf(it)["args"].([]any); !ok || len(raw) != 0 {
-					t.Fatalf("v1=%v, item %v: status.args must be an empty array", v1, it)
+				if raw, ok := statusOf(it)["args"].([]any); !ok || !slices.Equal(raw, want) {
+					t.Fatalf("v1=%v, item %v: status.args=%v, want %v", v1, it, statusOf(it)["args"], want)
 				}
 			}
 		}
@@ -409,8 +410,8 @@ func TestModelsInputModalities(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			cfg := schedtest.Config("a", "b", "c", "d")
-			cfg.Llama.DefaultArgs = slices.Clone(c.defaults)
 			for i := range cfg.Models {
+				cfg.Models[i].RT = config.LlamaRuntimeSpec(cfg.Llama.ServerExe, c.defaults)
 				cfg.Models[i].Args = append([]string{"-c", "16384"}, c.args...)
 				cfg.Models[i].ContextLength = 16384
 			}
@@ -452,8 +453,8 @@ func TestModelsInputModalities(t *testing.T) {
 						if meta, ok := item["meta"].(map[string]any); ok && meta["n_ctx"] != float64(16384) {
 							t.Fatalf("GET %s: model %v meta.n_ctx %v, want 16384", path, item["id"], meta["n_ctx"])
 						}
-						if args, ok := statusOf(item)["args"].([]any); !ok || len(args) != 0 {
-							t.Fatalf("GET %s: model %v status.args must be an empty array", path, item["id"])
+						if args, ok := statusOf(item)["args"].([]any); !ok || !slices.Equal(args, []any{"--ctx-size", "16384"}) {
+							t.Fatalf("GET %s: model %v status.args=%v, want [--ctx-size 16384]", path, item["id"], statusOf(item)["args"])
 						}
 					}
 					for _, private := range []string{cfg.Llama.ServerExe, projector, "projection-secret.gguf", "--mmproj", "-mm", "--no-mmproj", "--no-webui"} {
@@ -547,7 +548,7 @@ func TestPropsForwardsToLoadedModel(t *testing.T) {
 	b.SetPlan("a", schedtest.Plan{Handler: propsHandler(seen)})
 	st := newStack(t, schedtest.Config("a", "b"), b, b)
 	loadAndWait(t, st, "a")
-	for _, path := range []string{"/props?model=a&autoload=false", "/props"} {
+	for _, path := range []string{"/props?model=a&autoload=false"} {
 		resp, body := st.authed(http.MethodGet, path, "")
 		if resp.StatusCode != 200 || string(body) != `{"chat_template":"tmpl"}` {
 			t.Fatalf("GET %s: %d %s", path, resp.StatusCode, body)
@@ -556,7 +557,14 @@ func TestPropsForwardsToLoadedModel(t *testing.T) {
 			t.Fatalf("upstream saw %q, want %q", got, want)
 		}
 	}
-	resp, body := st.authed(http.MethodPost, "/props", "")
+	resp, body := st.authed(http.MethodGet, "/props", "")
+	if resp.StatusCode != 200 || strings.TrimSpace(string(body)) != `{"role":"router","models_autoload":true}` {
+		t.Fatalf("GET /props: %d %s", resp.StatusCode, body)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("GET /props reached upstream: %s", <-seen)
+	}
+	resp, body = st.authed(http.MethodPost, "/props", "")
 	wantError(t, resp, body, 405, "method_not_allowed", "invalid_request_error")
 	schedtest.Eventually(t, 2*time.Second, func() bool { return st.sched.Snapshot().Inflight == 0 }) // Lease возвращены
 }
@@ -580,7 +588,18 @@ func TestPropsNeverLoads(t *testing.T) {
 	}
 	notLoaded("/props?model=a&autoload=false", "a") // Empty
 	notLoaded("/props?model=a&autoload=true", "a")  // autoload клиента ничего не меняет
-	notLoaded("/props", "")
+	{
+		before := st.sched.Snapshot()
+		resp, body := st.authed(http.MethodGet, "/props", "")
+		if resp.StatusCode != 200 || strings.TrimSpace(string(body)) != `{"role":"router","models_autoload":true}` {
+			t.Fatalf("GET /props: %d %s", resp.StatusCode, body)
+		}
+		sn := st.sched.Snapshot()
+		if sn.Phase != before.Phase || sn.Gen != before.Gen || sn.Current != before.Current || sn.Target != before.Target ||
+			len(sn.Queue) != len(before.Queue) || sn.Inflight != 0 {
+			t.Fatalf("GET /props changed the scheduler: %+v -> %+v", before, sn)
+		}
+	}
 	resp, body := st.authed(http.MethodGet, "/props?model=zz&autoload=false", "")
 	wantError(t, resp, body, 404, "model_not_found", "invalid_request_error")
 	if s := b.Starts(); len(s) != 0 {
@@ -662,4 +681,466 @@ func TestPropsStaleLease(t *testing.T) {
 	if len(seen) != 0 {
 		t.Fatalf("stale request reached upstream: %s", <-seen)
 	}
+}
+
+// H37 (§8.4 v3): GET /models и GET /v1/models при статусах loaded, loading, unloaded и failed для модели llama,
+// модели Strata и варианта: у каждого элемента source == "preset", остальные поля не изменены.
+func TestH37ModelsSourcePreset(t *testing.T) {
+	names := []string{
+		"ll-loaded", "ll-loading", "ll-unloaded", "ll-failed",
+		"st-loaded", "st-loading", "st-unloaded", "st-failed",
+	}
+	cfg := schedtest.Config(names...)
+	for i := range cfg.Models {
+		id := cfg.Models[i].ID
+		if strings.HasPrefix(id, "st-") {
+			cfg.Models[i].RT = config.RuntimeSpec{ID: "st", Kind: config.KindStrata, Dir: `C:\Strata`, Available: true}
+			cfg.Models[i].Path = `C:\Strata\install\` + id + `.json`
+			cfg.Models[i].ContextLength = 8192
+		}
+		cfg.Models[i].Variants = []config.Variant{{Name: "v", ID: id + "-v", Bias: []byte(`[[1,false]]`), Entries: 1}}
+	}
+
+	b := kindBackend{schedtest.New()}
+	b.SetPlan("ll-failed", schedtest.Plan{Fail: true})
+	b.SetPlan("st-failed", schedtest.Plan{Fail: true})
+	llGate := make(chan struct{})
+	stGate := make(chan struct{})
+	var closeLL, closeST sync.Once
+	t.Cleanup(func() {
+		closeLL.Do(func() { close(llGate) })
+		closeST.Do(func() { close(stGate) })
+	})
+	b.SetPlan("ll-loading", schedtest.Plan{Gate: llGate})
+	b.SetPlan("st-loading", schedtest.Plan{Gate: stGate})
+
+	st := newStack(t, cfg, b, b.Backend)
+
+	for i, failID := range []string{"ll-failed", "st-failed"} {
+		if err := st.sched.Load(failID); err != nil {
+			t.Fatal(err)
+		}
+		wantFailed := i + 1
+		schedtest.Eventually(t, 5*time.Second, func() bool {
+			sn := st.sched.Snapshot()
+			return sn.Phase == scheduler.PhaseEmpty && len(sn.Failed) == wantFailed
+		})
+	}
+
+	assertCatalog := func(stage string, wantStatus map[string]string) {
+		t.Helper()
+		for _, endpoint := range []string{"/models", "/v1/models"} {
+			v1 := endpoint == "/v1/models"
+			body := getJSON(t, st, endpoint)
+			if v1 && body["object"] != "list" {
+				t.Fatalf("%s %s: top object=%v, want list", stage, endpoint, body["object"])
+			}
+			if !v1 && body["object"] != "" {
+				t.Fatalf("%s %s: top object=%v, want empty string", stage, endpoint, body["object"])
+			}
+			its := items(body)
+			if len(its) != len(names)*2 {
+				t.Fatalf("%s %s: got %d items, want %d", stage, endpoint, len(its), len(names)*2)
+			}
+			for _, it := range its {
+				id := fmt.Sprint(it["id"])
+				if it["source"] != "preset" {
+					t.Fatalf("%s %s item %q: source=%#v, want %q", stage, endpoint, id, it["source"], "preset")
+				}
+				if it["can_remove"] != false {
+					t.Fatalf("%s %s item %q: can_remove=%v, want false", stage, endpoint, id, it["can_remove"])
+				}
+				wantCtxStr := "4096"
+				if strings.HasPrefix(id, "st-") {
+					wantCtxStr = "8192"
+				}
+				if args, ok := statusOf(it)["args"].([]any); !ok || !slices.Equal(args, []any{"--ctx-size", wantCtxStr}) {
+					t.Fatalf("%s %s item %q: status.args=%v, want [--ctx-size %s]", stage, endpoint, id, statusOf(it)["args"], wantCtxStr)
+				}
+				if !v1 {
+					if _, hasPath := it["path"]; hasPath {
+						t.Fatalf("%s %s item %q: unexpected path field", stage, endpoint, id)
+					}
+				} else {
+					wantCtx := float64(4096)
+					if strings.HasPrefix(id, "st-") {
+						wantCtx = 8192
+					}
+					if it["object"] != "model" || it["owned_by"] != "locallm" || it["context_length"] != wantCtx {
+						t.Fatalf("%s %s item %q: object=%v owned_by=%v context_length=%v", stage, endpoint, id, it["object"], it["owned_by"], it["context_length"])
+					}
+				}
+			}
+			for base, want := range wantStatus {
+				for _, id := range []string{base, base + "-v"} {
+					it := itemByID(body, id)
+					if it == nil {
+						t.Fatalf("%s %s: missing item %q", stage, endpoint, id)
+					}
+					stMap := statusOf(it)
+					if want == "failed" {
+						if stMap["value"] != failedValue || stMap["failed"] != true {
+							t.Fatalf("%s %s item %q: status=%v, want failed (%q, failed:true)", stage, endpoint, id, stMap, failedValue)
+						}
+					} else if stMap["value"] != want || stMap["failed"] != nil {
+						t.Fatalf("%s %s item %q: status=%v, want %q", stage, endpoint, id, stMap, want)
+					}
+				}
+			}
+		}
+	}
+
+	// 1. llama loaded, llama/strata unloaded, llama/strata failed
+	loadAndWait(t, st, "ll-loaded")
+	assertCatalog("llama-loaded", map[string]string{
+		"ll-loaded":   "loaded",
+		"ll-unloaded": "unloaded",
+		"ll-failed":   "failed",
+		"st-unloaded": "unloaded",
+		"st-failed":   "failed",
+	})
+
+	// 2. llama loading
+	if err := st.sched.Load("ll-loading"); err != nil {
+		t.Fatal(err)
+	}
+	schedtest.Eventually(t, 5*time.Second, func() bool {
+		sn := st.sched.Snapshot()
+		return sn.Phase == scheduler.PhaseLoading && sn.Current == "ll-loading"
+	})
+	assertCatalog("llama-loading", map[string]string{
+		"ll-loading":  "loading",
+		"ll-unloaded": "unloaded",
+		"ll-failed":   "failed",
+		"st-unloaded": "unloaded",
+		"st-failed":   "failed",
+	})
+	closeLL.Do(func() { close(llGate) })
+	schedtest.Eventually(t, 5*time.Second, func() bool {
+		sn := st.sched.Snapshot()
+		return sn.Phase == scheduler.PhaseReady && sn.Current == "ll-loading"
+	})
+
+	// 3. strata loaded
+	loadAndWait(t, st, "st-loaded")
+	assertCatalog("strata-loaded", map[string]string{
+		"st-loaded":   "loaded",
+		"ll-unloaded": "unloaded",
+		"ll-failed":   "failed",
+		"st-unloaded": "unloaded",
+		"st-failed":   "failed",
+	})
+
+	// 4. strata loading
+	if err := st.sched.Load("st-loading"); err != nil {
+		t.Fatal(err)
+	}
+	schedtest.Eventually(t, 5*time.Second, func() bool {
+		sn := st.sched.Snapshot()
+		return sn.Phase == scheduler.PhaseLoading && sn.Current == "st-loading"
+	})
+	assertCatalog("strata-loading", map[string]string{
+		"st-loading":  "loading",
+		"ll-unloaded": "unloaded",
+		"ll-failed":   "failed",
+		"st-unloaded": "unloaded",
+		"st-failed":   "failed",
+	})
+	closeST.Do(func() { close(stGate) })
+	schedtest.Eventually(t, 5*time.Second, func() bool {
+		sn := st.sched.Snapshot()
+		return sn.Phase == scheduler.PhaseReady && sn.Current == "st-loading"
+	})
+}
+
+// H38 (§8.4 v3): GET /props без model отвечает хост как router (200 {"role":"router","models_autoload":true})
+// при пустом автомате, во время загрузки и при загруженной модели — без Lease и без обращения к процессу;
+// на паузе — 503 host_paused; GET /props?model=a&autoload=false к загруженной a передаётся процессу модели.
+func TestH38PropsWithoutModelRouter(t *testing.T) {
+	seen := make(chan string, 4)
+	gate := make(chan struct{})
+	var closeGate sync.Once
+	t.Cleanup(func() { closeGate.Do(func() { close(gate) }) })
+
+	var grants int
+	var grantsMu sync.Mutex
+	b := schedtest.New()
+	b.SetPlan("a", schedtest.Plan{Handler: propsHandler(seen)})
+	b.SetPlan("b", schedtest.Plan{Gate: gate, Handler: propsHandler(seen)})
+	st := newStack(t, schedtest.Config("a", "b"), b, b, withAfterGrant(func(*http.Request) {
+		grantsMu.Lock()
+		grants++
+		grantsMu.Unlock()
+	}))
+
+	grantCount := func() int {
+		grantsMu.Lock()
+		defer grantsMu.Unlock()
+		return grants
+	}
+
+	assertRouterProps := func(stage string, wantPhase scheduler.Phase, wantCurrent string) {
+		t.Helper()
+		before := st.sched.Snapshot()
+		beforeGrants := grantCount()
+		resp, body := st.authed(http.MethodGet, "/props", "")
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("%s: status=%d content-type=%q body=%s", stage, resp.StatusCode, resp.Header.Get("Content-Type"), body)
+		}
+		if strings.TrimSpace(string(body)) != `{"role":"router","models_autoload":true}` {
+			t.Fatalf("%s: body=%s, want router props JSON", stage, body)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("%s: decode JSON: %v", stage, err)
+		}
+		if len(got) != 2 || got["role"] != "router" || got["models_autoload"] != true {
+			t.Fatalf("%s: got=%v, want {role:router models_autoload:true}", stage, got)
+		}
+		if len(seen) != 0 {
+			t.Fatalf("%s: GET /props reached model upstream: %s", stage, <-seen)
+		}
+		if grantCount() != beforeGrants {
+			t.Fatalf("%s: GET /props acquired a Lease (grants %d -> %d)", stage, beforeGrants, grantCount())
+		}
+		after := st.sched.Snapshot()
+		if after.Phase != wantPhase || after.Current != wantCurrent ||
+			after.Phase != before.Phase || after.Gen != before.Gen || after.Current != before.Current ||
+			after.Target != before.Target || len(after.Queue) != len(before.Queue) || after.Inflight != 0 {
+			t.Fatalf("%s: scheduler changed or unexpected: %+v -> %+v", stage, before, after)
+		}
+	}
+
+	// 1. Пустой автомат
+	assertRouterProps("empty", scheduler.PhaseEmpty, "")
+	if s := b.Starts(); len(s) != 0 {
+		t.Fatalf("empty starts=%v, want none", s)
+	}
+
+	// 2. Во время загрузки
+	if err := st.sched.Load("b"); err != nil {
+		t.Fatal(err)
+	}
+	schedtest.Eventually(t, 5*time.Second, func() bool {
+		sn := st.sched.Snapshot()
+		return sn.Phase == scheduler.PhaseLoading && sn.Current == "b"
+	})
+	assertRouterProps("loading", scheduler.PhaseLoading, "b")
+	closeGate.Do(func() { close(gate) })
+	schedtest.Eventually(t, 5*time.Second, func() bool {
+		sn := st.sched.Snapshot()
+		return sn.Phase == scheduler.PhaseReady && sn.Current == "b"
+	})
+
+	// 3. При загруженной модели
+	loadAndWait(t, st, "a")
+	assertRouterProps("loaded", scheduler.PhaseReady, "a")
+
+	// 4. GET /props?model=a&autoload=false к загруженной a передаётся процессу модели
+	beforeGrants := grantCount()
+	resp, body := st.authed(http.MethodGet, "/props?model=a&autoload=false", "")
+	if resp.StatusCode != http.StatusOK || string(body) != `{"chat_template":"tmpl"}` {
+		t.Fatalf("GET /props?model=a&autoload=false: %d %s", resp.StatusCode, body)
+	}
+	if got, want := <-seen, `GET /props?model=a&autoload=false auth=""`; got != want {
+		t.Fatalf("upstream saw %q, want %q", got, want)
+	}
+	if grantCount() != beforeGrants+1 {
+		t.Fatalf("GET /props?model=a did not grant Lease: grants %d -> %d", beforeGrants, grantCount())
+	}
+	schedtest.Eventually(t, 2*time.Second, func() bool { return st.sched.Snapshot().Inflight == 0 })
+
+	// 5. На паузе — 503 host_paused
+	if err := st.sched.Pause(false); err != nil {
+		t.Fatal(err)
+	}
+	beforeGrants = grantCount()
+	resp, body = st.authed(http.MethodGet, "/props", "")
+	e := wantError(t, resp, body, http.StatusServiceUnavailable, "host_paused", "server_error")
+	if resp.Header.Get("x-should-retry") != "false" || e["message"] != pausedMessage {
+		t.Fatalf("paused GET /props: x-should-retry=%q error=%v", resp.Header.Get("x-should-retry"), e)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("paused GET /props reached upstream: %s", <-seen)
+	}
+	if grantCount() != beforeGrants || st.sched.Snapshot().Inflight != 0 {
+		t.Fatalf("paused GET /props changed grants or inflight")
+	}
+	if err := st.sched.Resume(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// H39 (§8.4 v3): GET /models и GET /v1/models: у qwen4 (контекст 262144) status.args — ["--ctx-size","262144"] при
+// unloaded, loading, loaded и failed; у варианта — контекст его имени запуска; у профиля — контекст профиля;
+// у модели без известного контекста — []; других аргументов в status.args нет.
+func TestH39ModelsStatusArgsCtxSize(t *testing.T) {
+	cfg := schedtest.Config("qwen4", "qwen4-128k", "llama-m", "llama-m-small", "noctx")
+	strataRT := config.RuntimeSpec{ID: "st", Kind: config.KindStrata, Dir: `C:\Strata`, Available: true}
+	cfg.Models = []config.Model{
+		{
+			ID: "qwen4", Base: "qwen4", RT: strataRT,
+			Path:          `C:\Strata\install\qwen4.json`,
+			Args:          []string{"--max-context", "262144", "--kv", "int8", "--secret-arg"},
+			ContextLength: 262144,
+			Variants:      []config.Variant{{Name: "ru", ID: "qwen4-ru", Bias: []byte(`[[1,false]]`), Entries: 1}},
+		},
+		{
+			ID: "qwen4-128k", Base: "qwen4", Profile: "128k", RT: strataRT,
+			Path:          `C:\Strata\install\qwen4.json`,
+			Args:          []string{"--max-context", "131072", "--secret-prof"},
+			ContextLength: 131072,
+			Variants:      []config.Variant{{Name: "ru", ID: "qwen4-128k-ru", Bias: []byte(`[[1,false]]`), Entries: 1}},
+		},
+		{
+			ID: "llama-m", Base: "llama-m",
+			Path:          `C:\models\llama-m.gguf`,
+			Args:          []string{"-c", "16384", "--no-webui"},
+			ContextLength: 16384,
+			Variants:      []config.Variant{{Name: "v", ID: "llama-m-v", Bias: []byte(`[[2,false]]`), Entries: 1}},
+		},
+		{
+			ID: "llama-m-small", Base: "llama-m", Profile: "small",
+			Path:          `C:\models\llama-m.gguf`,
+			Args:          []string{"-c", "8192", "--no-webui"},
+			ContextLength: 8192,
+			Variants:      []config.Variant{{Name: "v", ID: "llama-m-small-v", Bias: []byte(`[[2,false]]`), Entries: 1}},
+		},
+		{
+			ID: "noctx", Base: "noctx",
+			Path:          `C:\models\noctx.gguf`,
+			Args:          []string{"--no-webui"},
+			ContextLength: 0,
+			Variants:      []config.Variant{{Name: "v", ID: "noctx-v", Bias: []byte(`[[3,false]]`), Entries: 1}},
+		},
+	}
+
+	b := kindBackend{schedtest.New()}
+	st := newStack(t, cfg, b, b.Backend)
+
+	wantArgs := map[string][]any{
+		"qwen4":           {"--ctx-size", "262144"},
+		"qwen4-ru":        {"--ctx-size", "262144"},
+		"qwen4-128k":      {"--ctx-size", "131072"},
+		"qwen4-128k-ru":   {"--ctx-size", "131072"},
+		"llama-m":         {"--ctx-size", "16384"},
+		"llama-m-v":       {"--ctx-size", "16384"},
+		"llama-m-small":   {"--ctx-size", "8192"},
+		"llama-m-small-v": {"--ctx-size", "8192"},
+		"noctx":           {},
+		"noctx-v":         {},
+	}
+	wantCtx := map[string]int{
+		"qwen4":           262144,
+		"qwen4-ru":        262144,
+		"qwen4-128k":      131072,
+		"qwen4-128k-ru":   131072,
+		"llama-m":         16384,
+		"llama-m-v":       16384,
+		"llama-m-small":   8192,
+		"llama-m-small-v": 8192,
+		"noctx":           0,
+		"noctx-v":         0,
+	}
+	leakedArgs := []string{"--max-context", "--kv", "int8", "--secret-arg", "--secret-prof", "--no-webui"}
+
+	assertCatalog := func(stage string, qwenStatus string) {
+		t.Helper()
+		for _, endpoint := range []string{"/models", "/v1/models"} {
+			v1 := endpoint == "/v1/models"
+			resp, rawBody := st.authed(http.MethodGet, endpoint, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s %s: status=%d body=%s", stage, endpoint, resp.StatusCode, rawBody)
+			}
+			for _, secret := range leakedArgs {
+				if strings.Contains(string(rawBody), secret) {
+					t.Fatalf("%s %s: response leaked argument %q", stage, endpoint, secret)
+				}
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rawBody, &body); err != nil {
+				t.Fatalf("%s %s: decode: %v", stage, endpoint, err)
+			}
+			its := items(body)
+			if len(its) != len(wantArgs) {
+				t.Fatalf("%s %s: got %d items, want %d", stage, endpoint, len(its), len(wantArgs))
+			}
+			for _, it := range its {
+				id := fmt.Sprint(it["id"])
+				want, ok := wantArgs[id]
+				if !ok {
+					t.Fatalf("%s %s: unexpected item %q", stage, endpoint, id)
+				}
+				stMap := statusOf(it)
+				gotArgs, ok := stMap["args"].([]any)
+				if !ok || !slices.Equal(gotArgs, want) {
+					t.Fatalf("%s %s item %q: status.args=%#v, want %#v", stage, endpoint, id, stMap["args"], want)
+				}
+				if v1 {
+					if c := wantCtx[id]; c > 0 {
+						if it["context_length"] != float64(c) {
+							t.Fatalf("%s %s item %q: context_length=%v, want %d", stage, endpoint, id, it["context_length"], c)
+						}
+					} else if _, exists := it["context_length"]; exists {
+						t.Fatalf("%s %s item %q: unexpected context_length=%v", stage, endpoint, id, it["context_length"])
+					}
+				}
+				if id == "qwen4" || id == "qwen4-ru" {
+					switch qwenStatus {
+					case "failed":
+						if stMap["value"] != failedValue || stMap["failed"] != true {
+							t.Fatalf("%s %s item %q: status=%v, want failed", stage, endpoint, id, stMap)
+						}
+					default:
+						if stMap["value"] != qwenStatus || stMap["failed"] != nil {
+							t.Fatalf("%s %s item %q: status=%v, want %q", stage, endpoint, id, stMap, qwenStatus)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 1. qwen4 unloaded (и все остальные модели/профили/варианты unloaded)
+	assertCatalog("qwen4-unloaded", "unloaded")
+
+	// 2. qwen4 loading
+	gate := make(chan struct{})
+	var closeGate sync.Once
+	t.Cleanup(func() { closeGate.Do(func() { close(gate) }) })
+	b.SetPlan("qwen4", schedtest.Plan{Gate: gate})
+	if err := st.sched.Load("qwen4"); err != nil {
+		t.Fatal(err)
+	}
+	schedtest.Eventually(t, 5*time.Second, func() bool {
+		sn := st.sched.Snapshot()
+		return sn.Phase == scheduler.PhaseLoading && sn.Current == "qwen4"
+	})
+	assertCatalog("qwen4-loading", "loading")
+
+	// 3. qwen4 loaded
+	closeGate.Do(func() { close(gate) })
+	schedtest.Eventually(t, 5*time.Second, func() bool {
+		sn := st.sched.Snapshot()
+		return sn.Phase == scheduler.PhaseReady && sn.Current == "qwen4"
+	})
+	assertCatalog("qwen4-loaded", "loaded")
+
+	// 4. Профиль qwen4-128k и модель без известного контекста noctx в статусе loaded
+	loadAndWait(t, st, "qwen4-128k")
+	assertCatalog("profile-loaded", "unloaded")
+
+	loadAndWait(t, st, "noctx")
+	assertCatalog("noctx-loaded", "unloaded")
+
+	// 5. qwen4 failed
+	b.SetPlan("qwen4", schedtest.Plan{Fail: true})
+	if err := st.sched.Load("qwen4"); err != nil {
+		t.Fatal(err)
+	}
+	schedtest.Eventually(t, 5*time.Second, func() bool {
+		sn := st.sched.Snapshot()
+		return sn.Phase == scheduler.PhaseEmpty && len(sn.Failed) == 1
+	})
+	assertCatalog("qwen4-failed", "failed")
 }

@@ -31,6 +31,15 @@ type Upstream struct {
 	PID       int
 	Transport *http.Transport
 	Done      <-chan ExitInfo
+	// Kind — вид процесса поколения: "llama" или "strata"; пусто — "llama" (§4.4 v3). Заполняет супервизор из m.RT.Kind
+	// до возврата Upstream автомату, после этого поле не меняется. Автомат читает его только при готовности, чтобы
+	// у поколения Strata взять ContextLength и Vision в Running; шлюз берёт из него вид поколения для разрешённых
+	// маршрутов (§8.3 v3).
+	Kind string
+	// Фактические контекст и модальности запущенного поколения Strata (из runtime.Prepare при Kind == config.KindStrata, §6.6 v3),
+	// чтобы Snapshot.Running отражал фактические параметры процесса при обновлении run-конфига.
+	ContextLength int
+	Vision        bool
 
 	ctx    context.Context
 	cancel context.CancelFunc

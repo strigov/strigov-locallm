@@ -44,7 +44,12 @@ type rig struct {
 
 func newRig(t *testing.T, o testutil.HostOptions) *rig {
 	t.Helper()
-	h := testutil.NewHostDir(t, o)
+	return newRigAt(t, testutil.NewHostDir(t, o))
+}
+
+// newRigAt — newRig над уже подготовленным каталогом h.
+func newRigAt(t *testing.T, h testutil.HostDir) *rig {
+	t.Helper()
 	cfg, err := config.Load(h.Config)
 	if err != nil {
 		t.Fatal(err)

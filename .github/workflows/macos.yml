@@ -1,0 +1,36 @@
+name: macOS host smoke test
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build host and tools
+        run: |
+          go version
+          version=$(cat VERSION)
+          go build -trimpath -ldflags "-s -w -X main.version=$version" -o "$RUNNER_TEMP/locallm-host" ./cmd/locallm-host
+          go build -trimpath -o "$RUNNER_TEMP/fakeupstream" ./cmd/fakeupstream
+          go build -trimpath -o "$RUNNER_TEMP/ggufinfo" ./cmd/ggufinfo
+          test "$("$RUNNER_TEMP/locallm-host" --version)" = "$version"
+      - name: Exercise local API and process shutdown
+        run: python3 scripts/smoke-posix.py "$RUNNER_TEMP/locallm-host" "$RUNNER_TEMP/fakeupstream"
+      - name: Test portable packages
+        if: success() || failure()
+        run: |
+          go test -count=1 ./internal/config ./internal/desktop ./internal/gguf ./internal/hostfile \
+            ./internal/runtime/... ./internal/supervisor ./internal/ui ./internal/vram

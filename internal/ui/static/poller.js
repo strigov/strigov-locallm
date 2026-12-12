@@ -51,13 +51,14 @@ export class Poller {
       const st = await this.fetchState();
       if (this.running) this.onState(st);
     } catch (err) {
+      if (!this.running) return;
       if (err && err.status === 401) {
         this.dead = true;
         this.stop();
         this.onAuthLost(err);
         return;
       }
-      if (this.running) this.onError(err);
+      this.onError(err);
     } finally {
       this.busy = false;
     }

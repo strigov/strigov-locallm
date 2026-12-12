@@ -72,6 +72,17 @@ func errHostPaused() *apiError {
 		Message: scheduler.ErrPaused.Error(), Headers: map[string]string{"x-should-retry": "false"}}
 }
 
+// errVariantUnavailable — 503 variant_unavailable: список варианта не прочитан при последней сборке (§10.7 v3).
+func errVariantUnavailable(variant, runtime string) *apiError {
+	return &apiError{
+		Status:  http.StatusServiceUnavailable,
+		Code:    "variant_unavailable",
+		Type:    "server_error",
+		Message: fmt.Sprintf("variant %q has no bias list: runtime %q was not available when the models were applied; apply the models file again", variant, runtime),
+		Headers: map[string]string{"x-should-retry": "false"},
+	}
+}
+
 // cmdError — ответ на ошибку команды Load или Unload: пауза — 503; модели уже нет в каталоге автомата (гонка
 // с удалением) — 404 со списком из live; ErrHalted и остановленный цикл — 500.
 func (s *server) cmdError(model string, err error) *apiError {
@@ -79,7 +90,7 @@ func (s *server) cmdError(model string, err error) *apiError {
 	case errors.Is(err, scheduler.ErrPaused):
 		return errHostPaused()
 	case errors.Is(err, scheduler.ErrModelNotFound):
-		return errModelNotFound(model, s.live.Load().ModelIDs())
+		return errModelNotFound(model, s.live.Load().ClientIDs())
 	}
 	return errInternal(err)
 }
@@ -96,7 +107,7 @@ func (s *server) schedError(r *http.Request, model string, err error) *apiError 
 	var le *scheduler.LoadFailedError
 	switch {
 	case errors.Is(err, scheduler.ErrModelNotFound):
-		return errModelNotFound(model, s.live.Load().ModelIDs())
+		return errModelNotFound(model, s.live.Load().ClientIDs())
 	case errors.Is(err, scheduler.ErrPaused): // A0, A1p
 		return errHostPaused()
 	case errors.As(err, &ce):

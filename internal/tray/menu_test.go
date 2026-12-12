@@ -170,7 +170,8 @@ func TestMenuLayout(t *testing.T) {
 		got = append(got, s)
 	}
 	want := []string{"locallm-host (off)", "---", ru(i18n.MenuLoad), ru(i18n.MenuUnload), ru(i18n.MenuForce), ru(i18n.MenuPause), "---",
-		ru(i18n.MenuPanel), ru(i18n.MenuLog), ru(i18n.MenuFolder), ru(i18n.MenuAutostart) + " [ ]", i18n.RU.T(i18n.MenuLanguage), "---", ru(i18n.MenuQuit)}
+		ru(i18n.MenuPanel), ru(i18n.MenuRuntimes), ru(i18n.MenuAddRuntime), ru(i18n.MenuLog), ru(i18n.MenuFolder),
+		ru(i18n.MenuAutostart) + " [ ]", i18n.RU.T(i18n.MenuLanguage), "---", ru(i18n.MenuQuit)}
 	if !slices.Equal(got, want) {
 		t.Fatalf("menu:\n%s", strings.Join(got, "\n"))
 	}
@@ -270,20 +271,23 @@ func TestMenuClicks(t *testing.T) {
 	if c := click(load.sub[1]); c != (Click{Action: ActLoad, Model: "b"}) {
 		t.Fatalf("load b: %+v", c)
 	}
-	for i, want := range map[int]Action{3: ActUnload, 4: ActForce, 5: ActPause, 7: ActPanel, 8: ActLog, 9: ActFolder, 13: ActQuit} {
+	at := func(k i18n.Key) int { return topIndex(t, d, ru(k)) }
+	pause, autostart := at(i18n.MenuPause), at(i18n.MenuAutostart)
+	for i, want := range map[int]Action{at(i18n.MenuUnload): ActUnload, at(i18n.MenuForce): ActForce, pause: ActPause,
+		at(i18n.MenuPanel): ActPanel, at(i18n.MenuLog): ActLog, at(i18n.MenuFolder): ActFolder, at(i18n.MenuQuit): ActQuit} {
 		if c := click(d.top[i]); c.Action != want {
 			t.Fatalf("item %d %q: %+v, want %v", i, d.top[i].title, c, want)
 		}
 	}
 	m.Apply(View(&scheduler.Snapshot{Paused: true, Catalog: catalog("a", "b")}, -1, now, i18n.RU))
-	if d.item(func() *fakeItem { return d.top[5] }).title != ru(i18n.MenuResume) || click(d.top[5]).Action != ActResume {
+	if d.item(func() *fakeItem { return d.top[pause] }).title != ru(i18n.MenuResume) || click(d.top[pause]).Action != ActResume {
 		t.Fatal("paused: the pause item must say «Продолжить» and resume")
 	}
 	m.SetAutostart(true)
-	if !d.item(func() *fakeItem { return d.top[10] }).checked {
+	if !d.item(func() *fakeItem { return d.top[autostart] }).checked {
 		t.Fatal("autostart checkbox not checked")
 	}
-	if c := click(d.top[10]); c != (Click{Action: ActAutostart, Checked: true}) {
+	if c := click(d.top[autostart]); c != (Click{Action: ActAutostart, Checked: true}) {
 		t.Fatalf("autostart: %+v", c)
 	}
 	d.reset()
@@ -325,8 +329,9 @@ func TestFollowDoesNotWaitForVRAM(t *testing.T) {
 		close(done)
 	}()
 	status := func() string { return d.item(func() *fakeItem { return d.top[0] }).title }
+	autostart := topIndex(t, d, ru(i18n.MenuAutostart))
 	waitFor(t, func() bool {
-		return status() == "Готова: a" && d.item(func() *fakeItem { return d.top[10] }).checked
+		return status() == "Готова: a" && d.item(func() *fakeItem { return d.top[autostart] }).checked
 	})
 	snap.Store(&scheduler.Snapshot{Phase: scheduler.PhaseEmpty})
 	waitFor(t, func() bool { return status() == "Модель не загружена" })
@@ -363,7 +368,9 @@ func TestMenuLanguage(t *testing.T) {
 	clicks := make(chan Click, 8)
 	d := newFakeDriver(t)
 	m := NewMenu(d, i18n.RU, func(c Click) { clicks <- c })
-	lang := d.top[11]
+	at := func(k i18n.Key) int { return topIndex(t, d, i18n.RU.T(k)) }
+	autostart, quit := at(i18n.MenuAutostart), at(i18n.MenuQuit)
+	lang := d.top[at(i18n.MenuLanguage)]
 	if lang.title != i18n.RU.T(i18n.MenuLanguage) || len(lang.sub) != 3 {
 		t.Fatalf("language item %q with %d sub items", lang.title, len(lang.sub))
 	}
@@ -383,9 +390,9 @@ func TestMenuLanguage(t *testing.T) {
 	}
 	m.Apply(View(&scheduler.Snapshot{Paused: true, Catalog: catalog("a")}, -1, now, i18n.RU))
 	m.SetLang(i18n.EN)
-	if d.top[2].title != "Load" || d.top[5].title != "Resume" || d.top[12].title != "---" || d.top[13].title != "Exit" ||
-		d.top[10].title != "Start when signing in to Windows" || lang.title != "Language" {
-		t.Fatalf("titles after SetLang: %q %q %q %q", d.top[2].title, d.top[5].title, d.top[13].title, lang.title)
+	if d.top[2].title != "Load" || d.top[5].title != "Resume" || d.top[quit-1].title != "---" || d.top[quit].title != "Exit" ||
+		d.top[autostart].title != "Start when signing in to Windows" || lang.title != "Language" {
+		t.Fatalf("titles after SetLang: %q %q %q %q", d.top[2].title, d.top[5].title, d.top[quit].title, lang.title)
 	}
 	if lang.sub[0].checked || !lang.sub[1].checked || lang.sub[2].checked {
 		t.Fatal("check marks after SetLang")
@@ -402,3 +409,66 @@ func TestMenuLanguage(t *testing.T) {
 }
 
 func ru(k i18n.Key) string { return i18n.RU.T(k) }
+
+// topIndex — номер пункта верхнего уровня с заголовком title; нет или их несколько — провал теста.
+func topIndex(t *testing.T, d *fakeDriver, title string) int {
+	t.Helper()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	found := -1
+	for i, it := range d.top {
+		if it.title == title {
+			if found >= 0 {
+				t.Fatalf("two top items %q", title)
+			}
+			found = i
+		}
+	}
+	if found < 0 {
+		t.Fatalf("no top item %q", title)
+	}
+	return found
+}
+
+// §12.1 v3: после «Открыть панель» — «Рантаймы и папки…» и «Добавить рантайм…»; активны всегда (и на паузе), щелчок —
+// ActRuntimes и ActAddRuntime; SetLang переименовывает их.
+func TestRuntimeMenuItems(t *testing.T) {
+	clicks := make(chan Click, 8)
+	d := newFakeDriver(t)
+	m := NewMenu(d, i18n.RU, func(c Click) { clicks <- c })
+	panel := topIndex(t, d, ru(i18n.MenuPanel))
+	rts, add := d.top[panel+1], d.top[panel+2]
+	if rts.title != "Рантаймы и папки…" || add.title != "Добавить рантайм…" || rts.checkbox || add.checkbox {
+		t.Fatalf("items after the panel: %q, %q", rts.title, add.title)
+	}
+	m.Apply(View(&scheduler.Snapshot{Paused: true, Phase: scheduler.PhaseStopping, Current: "a", Halted: true}, -1, now, i18n.RU))
+	if !d.item(func() *fakeItem { return rts }).enabled || !d.item(func() *fakeItem { return add }).enabled {
+		t.Fatal("runtime items must always be enabled")
+	}
+	for _, c := range []struct {
+		it   *fakeItem
+		want Action
+		name string
+	}{{rts, ActRuntimes, "runtimes"}, {add, ActAddRuntime, "add_runtime"}} {
+		c.it.ch <- struct{}{}
+		select {
+		case got := <-clicks:
+			if got != (Click{Action: c.want}) {
+				t.Fatalf("%q: %+v", c.it.title, got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%q: no click", c.it.title)
+		}
+		if c.want.String() != c.name {
+			t.Fatalf("action name %q", c.want.String())
+		}
+	}
+	m.SetLang(i18n.EN)
+	if rts.title != "Runtimes and folders…" || add.title != "Add runtime…" {
+		t.Fatalf("en: %q, %q", rts.title, add.title)
+	}
+	m.SetLang(i18n.ZH)
+	if rts.title != "运行时和文件夹…" || add.title != "添加运行时…" {
+		t.Fatalf("zh: %q, %q", rts.title, add.title)
+	}
+}

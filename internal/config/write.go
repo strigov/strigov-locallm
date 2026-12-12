@@ -14,8 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/windows"
 )
 
 // maxBackups — сколько копий .bak одного файла остаётся (§5.7 шаг 3 спецификации v2).
@@ -44,18 +42,8 @@ func (e *ChangedError) Error() string {
 var (
 	writeNow   = time.Now
 	syncWrite  = func(f *os.File) error { return f.Sync() }
-	moveFileEx = func(from, to string) error {
-		f, err := windows.UTF16PtrFromString(from)
-		if err != nil {
-			return err
-		}
-		t, err := windows.UTF16PtrFromString(to)
-		if err != nil {
-			return err
-		}
-		return windows.MoveFileEx(f, t, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
-	}
-	tmpSuffix = func() string {
+	moveFileEx = replaceFile
+	tmpSuffix  = func() string {
 		var b [4]byte
 		_, _ = rand.Read(b[:])
 		return hex.EncodeToString(b[:])
@@ -64,7 +52,7 @@ var (
 
 // WriteFileAtomic — атомарная запись §5.7: ETag текущего файла сверяется с ifMatch (иначе *ChangedError, ничего не
 // записано); байты пишутся во временный <имя>.tmp-<8 hex> в том же каталоге (O_EXCL, Sync); прежние байты — в копию
-// <имя>.<ГГГГММДДTччммссZ>.bak (UTC; при совпадении имени -1, -2, ...), затем MoveFileEx(REPLACE_EXISTING|WRITE_THROUGH);
+// <имя>.<ГГГГММДДTччммссZ>.bak (UTC; при совпадении имени -1, -2, ...), затем атомарная замена;
 // после замены остаются 10 самых новых копий этого файла. При ошибке временный файл удаляется, исходный не тронут.
 // Возвращает ETag записанных байтов и путь копии ("" — файла не было).
 func WriteFileAtomic(path string, data []byte, ifMatch string) (etag, backup string, err error) {
@@ -183,7 +171,7 @@ func writeBackup(path string, old []byte) (string, error) {
 func pruneBackups(path, keep string) {
 	dir, base := filepath.Dir(path), filepath.Base(path)
 	keepName := filepath.Base(keep)
-	re := regexp.MustCompile(`(?i)^` + regexp.QuoteMeta(base) + `\.(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$`)
+	re := regexp.MustCompile(backupPatternFlags + `^` + regexp.QuoteMeta(base) + `\.(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$`)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -195,7 +183,7 @@ func pruneBackups(path, keep string) {
 	var copies []copyFile
 	for _, e := range entries {
 		m := re.FindStringSubmatch(e.Name())
-		if m == nil || !e.Type().IsRegular() || strings.EqualFold(e.Name(), keepName) {
+		if m == nil || !e.Type().IsRegular() || pathEqual(e.Name(), keepName) {
 			continue
 		}
 		n, _ := strconv.Atoi(m[2]) // нет суффикса — 0

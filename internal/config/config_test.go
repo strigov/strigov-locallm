@@ -1,3 +1,5 @@
+//go:build windows
+
 package config
 
 import (
@@ -7,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/strigov/strigov-locallm/internal/testutil"
 )
 
 // testEnv создаёт заглушки файлов, на которые ссылаются testdata/config/*.yaml, и задаёт LOCALLM_TEST_DIR.
@@ -42,11 +46,20 @@ func TestLoadMinimalAppliesDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	local := os.Getenv("LOCALAPPDATA")
+	canonDir, err := Canonical(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defs := []string{"-ngl", "99", "-np", "1", "-fa", "on", "--cache-reuse", "256", "--no-webui"}
+	rt := Runtime{ID: "llama", Kind: "llama", Dir: canonDir, Exe: "llama-server.exe", DefaultArgs: defs, Implicit: true,
+		Argv0: dir + `\llama-server.exe`, Available: true}
+	spec := RuntimeSpec{ID: "llama", Kind: "llama", Dir: canonDir, Exe: "llama-server.exe", Argv0: dir + `\llama-server.exe`,
+		DefaultArgs: defs, Available: true}
 	want := Config{
 		Path: fixture("valid_minimal.yaml"),
 		Server: Server{Listen: "127.0.0.1:8080", APIKeysFile: local + `\locallm\keys.txt`,
 			AdminKeyFile: local + `\locallm\admin-key.txt`, StateFile: local + `\locallm\state.json`},
-		Llama: Llama{ServerExe: dir + `\llama-server.exe`, Port: 8081,
+		Llama: Llama{ServerExe: dir + `\llama-server.exe`, ServerExeSource: `%LOCALLM_TEST_DIR%\llama-server.exe`, Port: 8081,
 			DefaultArgs:       []string{"-ngl", "99", "-np", "1", "-fa", "on", "--cache-reuse", "256", "--no-webui"},
 			DefaultArgsSource: []string{"-ngl", "99", "-np", "1", "-fa", "on", "--cache-reuse", "256", "--no-webui"},
 			LoadTimeout:       300 * time.Second, StopTimeout: 10 * time.Second, LogLines: 1000},
@@ -56,8 +69,11 @@ func TestLoadMinimalAppliesDefaults(t *testing.T) {
 		Logging:    Logging{Dir: local + `\locallm\logs`, Level: "info", MaxSizeMiB: 10, MaxFiles: 5},
 		ModelsMode: ModeLegacy,
 		ModelsFile: filepath.Join(filepath.Dir(abs), "models.yaml"),
-		ModelsDoc:  &ModelsDoc{Models: []DocModel{{ID: "tiny", Path: `%LOCALLM_TEST_DIR%\model.gguf`}}},
-		Models:     []Model{{ID: "tiny", Base: "tiny", Path: dir + `\model.gguf`, Args: []string{}}},
+		ModelsDoc: &ModelsDoc{Version: 1, Models: []DocModel{{ID: "tiny", Path: `%LOCALLM_TEST_DIR%\model.gguf`}},
+			Implicit: &DocRuntime{ID: "llama", Kind: "llama", Dir: `%LOCALLM_TEST_DIR%`, Exe: "llama-server.exe", DefaultArgs: &defs}},
+		Models:     []Model{{ID: "tiny", Base: "tiny", RT: spec, Path: dir + `\model.gguf`, Args: []string{}}},
+		Runtimes:   []Runtime{rt},
+		DocVersion: 1,
 	}
 	if !reflect.DeepEqual(*c, want) {
 		t.Fatalf("got  %+v\nwant %+v", *c, want)
@@ -122,18 +138,53 @@ func TestModelLookup(t *testing.T) {
 	}
 }
 
+// TestExampleConfigLoads — примеры версии 2 собираются в каталог без предупреждений. Тест герметичный (ПР4 плана v3):
+// примеры копируются во временный каталог, корень C:\ в их тексте заменяется на <tmp>\C\, а заглушки создаются только
+// для списка ниже. Опечатка в пути примера даёт путь вне списка — файла нет, и тест падает.
 func TestExampleConfigLoads(t *testing.T) {
-	if _, err := os.Stat(`C:\llama\llama-server.exe`); err != nil {
-		t.Skip("target PC files not present")
-	}
 	dir := t.TempDir()
 	t.Setenv("LOCALAPPDATA", dir) // ключи, state.json и журналы из примера раскрываются во временный каталог
+	root := filepath.Join(dir, "C") + `\`
+	testutil.StubFile(t, root+`llama\llama-server.exe`)
+	for _, m := range []string{
+		`models\unsloth--Qwen3.8-27B-GGUF\Qwen3.8-27B-UD-IQ3_XXS.gguf`,
+		`models\google-- gemma-4-26B-q4-0-it-GGUF\gemma-4-26B_q4_0-it.gguf`,
+		`models\LiquidAI--LFM2.5-2.6B-GGUF\LFM2.5-2.6B-QAD-Q4_0.gguf`,
+	} {
+		testutil.GGUF(t, root+m, "llama", "", 0)
+	}
+	testutil.GGUF(t, root+`models\google-- gemma-4-26B-q4-0-it-GGUF\mmproj-gemma-4-26B-A4B-it-Q8_0.gguf`, "clip", "", 0)
+	testutil.FakeStrata(t, root+`Strata-QFN`,
+		testutil.WithFakeStrataRunConfig("strata-iq3_xxs.json", map[string]any{
+			"exe":        "component:strata-engine",
+			"tokenizer":  root + `Strata-QFN\packs\t\tokenizer`,
+			"model_name": "qwen3.8-flash-next",
+			"args":       []string{"--max-context", "65536"},
+			"vision":     map[string]any{},
+		}))
+	testutil.FakeStrata(t, root+`Strata-Q4`,
+		testutil.WithFakeStrataRunConfig("strata-qwen4-35b-a3b-ud-q4_k_xl.json", map[string]any{
+			"exe":        "component:strata-q4-lite",
+			"tokenizer":  root + `Strata-Q4\packs\t\tokenizer`,
+			"model_name": "qwen4",
+			"args":       []string{"--max-context", "131072"},
+		}))
+	if err := os.MkdirAll(root+`Strata-Q4\russian`, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+`Strata-Q4\russian\bias-soft-cyrillic.json`, []byte(`[[100,-2.5],[101,-3.0]]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+`Strata-Q4\russian\ban-cjk.json`, []byte(`[[200,false],[201,false]]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for src, dst := range map[string]string{"locallm.example.yaml": "locallm.yaml", "models.example.yaml": "models.yaml"} {
 		data, err := os.ReadFile(filepath.Join("..", "..", src))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, dst), data, 0o600); err != nil {
+		text := strings.ReplaceAll(string(data), `C:\`, root)
+		if err := os.WriteFile(filepath.Join(dir, dst), []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -144,14 +195,120 @@ func TestExampleConfigLoads(t *testing.T) {
 	if c.ModelsMode != ModeFile {
 		t.Fatalf("mode=%q want %q", c.ModelsMode, ModeFile)
 	}
+	if c.DocVersion != 2 {
+		t.Fatalf("doc version=%d want 2", c.DocVersion)
+	}
+	canon := func(rel string) string {
+		t.Helper()
+		p, err := Canonical(root + rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	wantRuntimes := []struct {
+		id, kind, dir string
+		modelsDirs    []string
+	}{
+		{"llama", KindLlama, canon("llama"), []string{canon("models")}},
+		{"strata-qfn", KindStrata, canon("Strata-QFN"), []string{canon("Strata-QFN")}},
+		{"strata-q4", KindStrata, canon("Strata-Q4"), []string{canon("Strata-Q4")}},
+	}
+	if len(c.Runtimes) != len(wantRuntimes) {
+		t.Fatalf("runtimes=%+v want %d", c.Runtimes, len(wantRuntimes))
+	}
+	for i, wr := range wantRuntimes {
+		r := c.Runtimes[i]
+		if r.ID != wr.id || r.Kind != wr.kind || !strings.EqualFold(r.Dir, wr.dir) || !r.Available || !reflect.DeepEqual(r.ModelsDirs, wr.modelsDirs) {
+			t.Fatalf("runtime[%d]=%+v want %+v", i, r, wr)
+		}
+	}
+	wantClientIDs := []string{
+		"qwen-coder", "qwen-coder-long", "gemma", "tiny",
+		"qfn", "qfn-128k",
+		"qwen4", "qwen4-ru-soft", "qwen4-ru",
+		"qwen4-128k", "qwen4-128k-ru-soft", "qwen4-128k-ru",
+		"qwen4-400k", "qwen4-400k-ru-soft", "qwen4-400k-ru",
+	}
+	if got := c.ClientIDs(); !reflect.DeepEqual(got, wantClientIDs) {
+		t.Fatalf("client ids=%v want %v", got, wantClientIDs)
+	}
+	wantCtx := map[string]int{
+		"qwen-coder":      32768,
+		"qwen-coder-long": 65536,
+		"gemma":           16384,
+		"tiny":            0,
+		"qfn":             65536,
+		"qfn-128k":        131072,
+		"qwen4":           262144,
+		"qwen4-128k":      131072,
+		"qwen4-400k":      409600,
+	}
+	for id, want := range wantCtx {
+		m, ok := c.Model(id)
+		if !ok {
+			t.Fatalf("model %q missing", id)
+		}
+		if m.ContextLength != want {
+			t.Fatalf("%s context_length=%d want %d", id, m.ContextLength, want)
+		}
+	}
+	if len(c.Warnings) != 0 {
+		t.Fatalf("warnings: %q", c.Warnings)
+	}
+	wantModelWarn := map[string][]string{"qfn": {"context_not_pinned"}}
+	if !reflect.DeepEqual(c.ModelWarnings, wantModelWarn) {
+		t.Fatalf("model warnings: %v want %v", c.ModelWarnings, wantModelWarn)
+	}
+}
+
+// TestExampleV1FixtureLoads — совместимость v1: прежние проверки TestExampleConfigLoads на копиях примеров версии 1
+// из testdata.
+func TestExampleV1FixtureLoads(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("LOCALAPPDATA", dir)
+	root := filepath.Join(dir, "C") + `\`
+	testutil.StubFile(t, root+`llama\llama-server.exe`)
+	for _, m := range []string{
+		`models\unsloth--Qwen3.8-27B-GGUF\Qwen3.8-27B-UD-IQ3_XXS.gguf`,
+		`models\google-- gemma-4-26B-q4-0-it-GGUF\gemma-4-26B_q4_0-it.gguf`,
+		`models\LiquidAI--LFM2.5-2.6B-GGUF\LFM2.5-2.6B-QAD-Q4_0.gguf`,
+	} {
+		testutil.GGUF(t, root+m, "llama", "", 0)
+	}
+	testutil.GGUF(t, root+`models\google-- gemma-4-26B-q4-0-it-GGUF\mmproj-gemma-4-26B-A4B-it-Q8_0.gguf`, "clip", "", 0)
+	for src, dst := range map[string]string{"locallm.v1.example.yaml": "locallm.yaml", "models.v1.example.yaml": "models.yaml"} {
+		data, err := os.ReadFile(filepath.Join("testdata", src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.ReplaceAll(string(data), `C:\`, root)
+		if err := os.WriteFile(filepath.Join(dir, dst), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := Load(filepath.Join(dir, "locallm.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ModelsMode != ModeFile {
+		t.Fatalf("mode=%q want %q", c.ModelsMode, ModeFile)
+	}
+	if c.DocVersion != 1 {
+		t.Fatalf("doc version=%d want 1", c.DocVersion)
+	}
 	if got, want := c.ModelIDs(), []string{"qwen-coder", "qwen-coder-long", "gemma", "tiny"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("catalog=%v want %v", got, want)
 	}
 	if m, _ := c.Model("qwen-coder-long"); m.ContextLength != 65536 {
 		t.Fatalf("qwen-coder-long context_length=%d want 65536", m.ContextLength)
 	}
-	if len(c.ModelsDirs) != 1 || !strings.EqualFold(c.ModelsDirs[0], `C:\models`) {
-		t.Fatalf("models_dirs=%q want [C:\\models]", c.ModelsDirs)
+	wantDir, err := Canonical(root + "models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ModelsDirs) != 1 || !strings.EqualFold(c.ModelsDirs[0], wantDir) {
+		t.Fatalf("models_dirs=%q want [%s]", c.ModelsDirs, wantDir)
 	}
 	if len(c.Warnings) != 0 {
 		t.Fatalf("warnings: %q", c.Warnings)

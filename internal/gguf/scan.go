@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/strigov/strigov-locallm/internal/config"
 )
 
 // Limits — лимиты поиска (§8.2).
@@ -44,19 +46,21 @@ type ScanError struct {
 	Path, Message string
 }
 
-// Scanner — поиск в models_dirs (§8.2). Одновременно идёт один поиск: второй вызов присоединяется к нему.
+// Scanner — поиск в models_dirs (§8.2). Вызов присоединяется к идущему поиску только при том же упорядоченном
+// наборе канонических корней (§9 v3); иначе начинается отдельный обход.
 type Scanner struct {
 	cache  *Cache
 	limits Limits
 	now    func() time.Time
 
 	mu      sync.Mutex
-	cur     *scanCall
-	started int // начатых обходов (проверка singleflight в тестах)
-	joined  int // вызовов, присоединившихся к идущему обходу (то же)
+	calls   map[string]*scanCall // ключ — канонические корни по порядку
+	started int                  // начатых обходов (проверка singleflight в тестах)
+	joined  int                  // вызовов, присоединившихся к идущему обходу (то же)
 }
 
 type scanCall struct {
+	key  string
 	done chan struct{}
 	res  ScanResult
 }
@@ -82,20 +86,40 @@ func NewScanner(c *Cache, l Limits, now func() time.Time) *Scanner {
 	if l.Timeout <= 0 {
 		l.Timeout = DefaultLimits.Timeout
 	}
-	return &Scanner{cache: c, limits: l, now: now}
+	return &Scanner{cache: c, limits: l, now: now, calls: map[string]*scanCall{}}
 }
 
-// Scan обходит корни (§8.2). Если поиск уже идёт, вызов ждёт его результат (его корни не учитываются). Ошибка —
+// rootsKey — ключ корней (config.RootsKey); точка подмены тестов (зависший Canonical).
+var rootsKey = config.RootsKey
+
+// Scan обходит корни (§8.2). Если уже идёт поиск с тем же упорядоченным набором канонических корней, вызов ждёт его
+// результат; поиск с другими корнями не ждётся и не используется (§9 v3). Ошибка —
 // только ctx.Err() ожидания: сам обход ограничен своими лимитами и уходом вызывающего не отменяется. Корень
 // открывается как указан; ссылки и junction внутри корня не обходятся и в выдачу не попадают.
 func (s *Scanner) Scan(ctx context.Context, roots []string) (ScanResult, error) {
+	if err := ctx.Err(); err != nil { // завершённый ctx — сразу, без присоединения к обходу
+		return ScanResult{}, err
+	}
+	// Canonical корней без ctx может висеть на сетевом пути: ключ считается в горутине, ожидание — до ctx.
+	// Корни копируются, а функция ключа захватывается до горутины: после таймаута вызывающий может переиспользовать
+	// свой срез, а тест — вернуть шов.
+	roots = slices.Clone(roots)
+	keyOf := rootsKey
+	kc := make(chan string, 1)
+	go func() { kc <- keyOf(roots) }()
+	var key string
+	select {
+	case key = <-kc:
+	case <-ctx.Done():
+		return ScanResult{}, ctx.Err()
+	}
 	s.mu.Lock()
-	c := s.cur
+	c := s.calls[key]
 	if c == nil {
-		c = &scanCall{done: make(chan struct{})}
-		s.cur = c
+		c = &scanCall{key: key, done: make(chan struct{})}
+		s.calls[key] = c
 		s.started++
-		go s.run(c, slices.Clone(roots))
+		go s.run(c, roots)
 	} else {
 		s.joined++
 	}
@@ -109,29 +133,79 @@ func (s *Scanner) Scan(ctx context.Context, roots []string) (ScanResult, error) 
 }
 
 func (s *Scanner) run(c *scanCall, roots []string) {
-	w := &walker{s: s, deadline: s.now().Add(s.limits.Timeout)}
-	for _, root := range roots {
-		if w.stopped {
-			break
-		}
-		w.dir(root, 0)
-	}
-	w.collect(w.read())
+	w := walkDirs(s.limits, s.now, roots, ggufAccept)
+	w.collect(w.read(s.cache))
 	c.res = w.res
 	s.mu.Lock()
-	s.cur = nil
+	delete(s.calls, c.key)
 	s.mu.Unlock()
 	close(c.done)
 }
 
 // walker — состояние одного обхода; dir и read работают в одной горутине.
 type walker struct {
-	s        *Scanner
+	limits   Limits
+	now      func() time.Time
+	accept   func(name string) bool
 	deadline time.Time
 	entries  int
 	files    []string
 	stopped  bool
 	res      ScanResult
+}
+
+func ggufAccept(name string) bool {
+	if !strings.EqualFold(filepath.Ext(name), ".gguf") {
+		return false
+	}
+	if m := shardRe.FindStringSubmatch(name); m != nil && m[1] != "00001" {
+		return false // в выдаче только шард 00001
+	}
+	return true
+}
+
+func walkDirs(l Limits, now func() time.Time, roots []string, accept func(name string) bool) *walker {
+	if now == nil {
+		now = time.Now
+	}
+	w := &walker{limits: l, now: now, accept: accept, deadline: now().Add(l.Timeout)}
+	for _, root := range roots {
+		if w.stopped {
+			break
+		}
+		w.dir(root, 0)
+	}
+	return w
+}
+
+// WalkDirs обходит roots с соблюдением лимитов глубины, записей, числа файлов и срока (§8.2, §9),
+// пропуская точки повторной обработки. Возвращает список путей, ошибки обхода каталогов, флаг усечения и deadline.
+func WalkDirs(l Limits, now func() time.Time, roots []string, accept func(name string) bool) (files []string, errs []ScanError, truncated bool, deadline time.Time) {
+	w := walkDirs(l, now, roots, accept)
+	return w.files, w.res.Errors, w.res.Truncated, w.deadline
+}
+
+// ReadFiles параллельно вызывает fn для каждого индекса files, пока не истекло expired.
+func ReadFiles(files []string, workers int, expired func() bool, fn func(i int, path string)) {
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range max(1, workers) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if expired() {
+					continue
+				}
+				fn(i, files[i])
+			}
+		}()
+	}
+	for i := 0; i < len(files) && !expired(); i++ {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
 }
 
 type fileResult struct {
@@ -145,10 +219,10 @@ func (w *walker) stop() {
 	w.res.Truncated = true
 }
 
-func (w *walker) expired() bool { return !w.s.now().Before(w.deadline) }
+func (w *walker) expired() bool { return !w.now().Before(w.deadline) }
 
 func (w *walker) fail(path string, err error) {
-	w.res.Errors = append(w.res.Errors, ScanError{Path: path, Message: unwrapPath(err).Error()})
+	w.res.Errors = append(w.res.Errors, ScanError{Path: path, Message: UnwrapPath(err).Error()})
 }
 
 // dirBatch — сколько записей каталога читается за раз: большой каталог не читается целиком сверх лимита записей.
@@ -174,7 +248,7 @@ func (w *walker) dir(path string, depth int) {
 			w.stop()
 			return
 		}
-		ents, err := f.ReadDir(min(dirBatch, w.s.limits.Entries-w.entries+1))
+		ents, err := f.ReadDir(min(dirBatch, w.limits.Entries-w.entries+1))
 		slices.SortFunc(ents, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 		w.entriesOf(path, depth, ents) // прочитанные до ошибки записи всё равно обходятся
 		if err != nil {
@@ -196,7 +270,7 @@ func (w *walker) entriesOf(path string, depth int, ents []os.DirEntry) {
 			w.stop()
 			return
 		}
-		if w.entries++; w.entries > w.s.limits.Entries {
+		if w.entries++; w.entries > w.limits.Entries {
 			w.stop()
 			return
 		}
@@ -207,18 +281,15 @@ func (w *walker) entriesOf(path string, depth int, ents []os.DirEntry) {
 			continue
 		}
 		switch {
-		case reparse(fi): // ссылки, junction и прочие точки повторной обработки
+		case IsReparse(fi): // ссылки, junction и прочие точки повторной обработки
 		case fi.IsDir():
-			if depth+1 > w.s.limits.Depth {
+			if depth+1 > w.limits.Depth {
 				w.res.Truncated = true
 				continue
 			}
 			w.dir(p, depth+1)
-		case fi.Mode().IsRegular() && strings.EqualFold(filepath.Ext(p), ".gguf"):
-			if m := shardRe.FindStringSubmatch(d.Name()); m != nil && m[1] != "00001" {
-				continue // в выдаче только шард 00001
-			}
-			if len(w.files) >= w.s.limits.Files {
+		case fi.Mode().IsRegular() && w.accept(d.Name()):
+			if len(w.files) >= w.limits.Files {
 				w.stop()
 				return
 			}
@@ -227,34 +298,16 @@ func (w *walker) entriesOf(path string, depth int, ents []os.DirEntry) {
 	}
 }
 
-// read — заголовки через кэш в limits.Workers горутинах. Срок проверяется в обработчике непосредственно перед
-// каждым чтением: после срока новые чтения не начинаются, даже если задание было отправлено до срока.
-func (w *walker) read() []fileResult {
+// read — заголовки через кэш в limits.Workers горутинах через общий ReadFiles.
+func (w *walker) read(c *Cache) []fileResult {
 	out := make([]fileResult, len(w.files))
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	for range max(1, w.s.limits.Workers) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				if w.expired() {
-					out[i].skipped = true
-					continue
-				}
-				out[i].info, out[i].err = w.s.cache.Get(context.Background(), w.files[i])
-			}
-		}()
-	}
-	sent := 0
-	for ; sent < len(w.files) && !w.expired(); sent++ {
-		jobs <- sent
-	}
-	close(jobs)
-	wg.Wait()
-	for i := sent; i < len(out); i++ {
+	for i := range out {
 		out[i].skipped = true
 	}
+	ReadFiles(w.files, w.limits.Workers, w.expired, func(i int, path string) {
+		info, err := c.Get(context.Background(), path)
+		out[i] = fileResult{info: info, err: err, skipped: false}
+	})
 	return out
 }
 

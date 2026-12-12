@@ -1,3 +1,5 @@
+//go:build windows
+
 package supervisor
 
 import (
@@ -13,8 +15,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"reflect"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,8 +27,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/strigov/strigov-locallm/internal/config"
+	"github.com/strigov/strigov-locallm/internal/fakeupstream"
 	"github.com/strigov/strigov-locallm/internal/hwtest"
 	"github.com/strigov/strigov-locallm/internal/scheduler"
+	"github.com/strigov/strigov-locallm/internal/scheduler/schedtest"
 	"github.com/strigov/strigov-locallm/internal/testutil"
 )
 
@@ -46,6 +51,36 @@ func (b *lockedBuffer) String() string {
 	return b.b.String()
 }
 
+// releaseTree — уборка теста без завершения по PID (PID завершённого процесса Windows может выдать чужому):
+// дерево текущего запуска завершается дескриптором его job; затем ждётся дочистка горутины wait, и только после неё
+// швы возвращаются к настоящим (иначе фоновая stopTree читала бы их одновременно со сбросом), и вызывается Stop.
+func releaseTree(s *Supervisor) {
+	s.mu.Lock()
+	p := s.cur
+	s.mu.Unlock()
+	if p != nil {
+		p.treeMu.Lock()
+		if !p.treeDone {
+			_ = terminateJob(p)
+		}
+		p.treeMu.Unlock()
+		select {
+		case <-p.cleaned:
+		case <-time.After(10 * time.Second):
+		}
+		// stopTree читает швы только под p.treeMu: сброс под ним же, и в ветке таймаута, когда фоновая дочистка
+		// ещё идёт.
+		p.treeMu.Lock()
+		s.terminate = terminateJob
+		s.jobActive = jobActiveProcesses
+		p.treeMu.Unlock()
+	} else {
+		s.terminate = terminateJob
+		s.jobActive = jobActiveProcesses
+	}
+	_ = s.Stop(context.Background())
+}
+
 func newTestSupervisor(t *testing.T, args ...string) (*Supervisor, config.Model) {
 	t.Helper()
 	exe := testutil.BuildFakeUpstream(t)
@@ -54,11 +89,8 @@ func newTestSupervisor(t *testing.T, args ...string) (*Supervisor, config.Model)
 	s := New(cfg, nil)
 	s.pollInterval = 50 * time.Millisecond
 	s.portWait = 500 * time.Millisecond
-	t.Cleanup(func() {
-		s.terminate = func(p *os.Process) error { return p.Kill() }
-		_ = s.Stop(context.Background())
-	})
-	return s, config.Model{ID: "a", Path: `C:\fake\model-a.gguf`, Args: args}
+	t.Cleanup(func() { releaseTree(s) })
+	return s, config.Model{ID: "a", Path: `C:\fake\model-a.gguf`, Args: args, RT: config.LlamaRuntimeSpec(exe, nil)}
 }
 
 var pidRe = regexp.MustCompile(`pid=(\d+)`)
@@ -156,7 +188,7 @@ func TestStartLoadTimeoutKillsProcess(t *testing.T) {
 
 func TestStartPortBusy(t *testing.T) {
 	s, m := newTestSupervisor(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(s.cfg.Llama.Port))
+	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(s.host.Port))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,10 +214,8 @@ func TestCrashAfterReadyDeliversExitInfo(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no ExitInfo")
 	}
-	time.Sleep(50 * time.Millisecond)
-	if s.Status().Running {
-		t.Fatal("running after crash")
-	}
+	// Running снимается после подтверждённой дочистки дерева (§7.2 v3), не сразу после события выхода.
+	schedtest.Eventually(t, 5*time.Second, func() bool { return !s.Status().Running })
 }
 
 func TestStopIdempotent(t *testing.T) {
@@ -213,13 +243,12 @@ func TestStopIdempotent(t *testing.T) {
 
 func TestStopUnconfirmedAfterThreeAttempts(t *testing.T) {
 	s, m := newTestSupervisor(t)
-	s.cfg.Llama.StopTimeout = 100 * time.Millisecond
-	up, err := s.Start(context.Background(), m)
-	if err != nil {
+	s.stopTimeout = 100 * time.Millisecond
+	if _, err := s.Start(context.Background(), m); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
-	s.terminate = func(*os.Process) error { calls++; return nil }
+	s.terminate = func(*proc) error { calls++; return nil }
 	start := time.Now()
 	if err := s.Stop(context.Background()); !errors.Is(err, scheduler.ErrStopUnconfirmed) {
 		t.Fatalf("err %v", err)
@@ -233,13 +262,12 @@ func TestStopUnconfirmedAfterThreeAttempts(t *testing.T) {
 	if _, err := s.Start(context.Background(), m); err == nil || errors.As(err, new(*LoadError)) {
 		t.Fatalf("second Start must be a plain error, got %v", err)
 	}
-	testutil.KillPID(up.PID)
 }
 
 func TestStartTimeoutWithUnconfirmedStop(t *testing.T) {
 	s, m := newTestSupervisor(t, "--loading", "30s")
-	s.cfg.Llama.StopTimeout = 100 * time.Millisecond
-	s.terminate = func(*os.Process) error { return nil }
+	s.stopTimeout = 100 * time.Millisecond
+	s.terminate = func(*proc) error { return nil }
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	if _, err := s.Start(ctx, m); !errors.Is(err, scheduler.ErrStopUnconfirmed) {
@@ -248,15 +276,22 @@ func TestStartTimeoutWithUnconfirmedStop(t *testing.T) {
 	if !s.Status().Running {
 		t.Fatal("process must stay owned")
 	}
-	testutil.KillPID(s.Status().PID)
 }
 
 // startJobHost запускает тестовый бинарь в режиме «хост-помощник» и возвращает PID хоста и дочернего процесса.
-func startJobHost(t *testing.T, exe, model string, args []string, port int, wait time.Duration) (int, int) {
+func startJobHost(t *testing.T, exe, model string, args []string, port int, wait time.Duration) (*os.Process, int) {
+	t.Helper()
+	host, child, _ := startJobHostTree(t, exe, model, args, port, wait)
+	return host, child
+}
+
+// startJobHostTree — startJobHost с переменными env хоста-помощника; третье значение — PID потомков процесса запуска
+// (LOCALLM_TEST_WAIT_DESCENDANT в env: помощник ждёт их появления в job запуска).
+func startJobHostTree(t *testing.T, exe, model string, args []string, port int, wait time.Duration, env ...string) (*os.Process, int, []int) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = append(os.Environ(), "LOCALLM_TEST_HELPER=jobhost", "LOCALLM_TEST_EXE="+exe, "LOCALLM_TEST_MODEL="+model,
-		"LOCALLM_TEST_ARGS="+strings.Join(args, "|"), "LOCALLM_TEST_PORT="+strconv.Itoa(port))
+	cmd.Env = append(append(os.Environ(), "LOCALLM_TEST_HELPER=jobhost", "LOCALLM_TEST_EXE="+exe, "LOCALLM_TEST_MODEL="+model,
+		"LOCALLM_TEST_ARGS="+strings.Join(args, "|"), "LOCALLM_TEST_PORT="+strconv.Itoa(port)), env...)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -264,7 +299,8 @@ func startJobHost(t *testing.T, exe, model string, args []string, port int, wait
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { testutil.KillPID(cmd.Process.Pid); _ = cmd.Wait() })
+	// Хост-помощник в job с KILL_ON_JOB_CLOSE: с ним умирают процесс запуска и его потомки; завершение — по дескриптору.
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	lines := make(chan string, 1)
 	go func() {
 		sc := bufio.NewScanner(out)
@@ -281,18 +317,22 @@ func startJobHost(t *testing.T, exe, model string, args []string, port int, wait
 		if !ok || !strings.HasPrefix(l, "CHILD ") {
 			t.Fatalf("job host: %q", l)
 		}
-		child, _ := strconv.Atoi(strings.TrimPrefix(l, "CHILD "))
-		t.Cleanup(func() { testutil.KillPID(child) })
-		return cmd.Process.Pid, child
+		var pids []int
+		for _, f := range strings.Fields(strings.TrimPrefix(l, "CHILD ")) {
+			pid, _ := strconv.Atoi(f)
+			pids = append(pids, pid)
+		}
+		return cmd.Process, pids[0], pids[1:]
 	case <-time.After(wait):
 		t.Fatal("job host did not report its child")
 	}
-	return 0, 0
+	return nil, 0, nil
 }
 
-func killHostAndWaitChild(t *testing.T, hostPID, childPID int) {
+// killHostAndWaitChild — taskkill /f хоста-помощника при удерживаемом дескрипторе его процесса.
+func killHostAndWaitChild(t *testing.T, host *os.Process, childPID int) {
 	t.Helper()
-	if out, err := exec.Command("taskkill", "/f", "/pid", strconv.Itoa(hostPID)).CombinedOutput(); err != nil {
+	if out, err := testutil.Taskkill(host); err != nil {
 		t.Fatalf("taskkill: %v %s", err, out)
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -304,18 +344,51 @@ func killHostAndWaitChild(t *testing.T, hostPID, childPID int) {
 	}
 }
 
+// J5: вложенный job запуска; при гибели хоста умирают и процесс запуска, и его потомок (режим spawn-first).
 func TestJobObjectKillsChildWhenHostDies(t *testing.T) {
 	exe := testutil.BuildFakeUpstream(t)
-	host, child := startJobHost(t, exe, `C:\fake\child.gguf`, nil, testutil.FreePort(t), 30*time.Second)
-	if !testutil.ProcessAlive(child) {
-		t.Fatal("child not running")
+	marker := filepath.Join(t.TempDir(), "marker.txt")
+	host, child, desc := startJobHostTree(t, exe, `C:\fake\child.gguf`, nil, testutil.FreePort(t), 30*time.Second,
+		fakeupstream.SpawnFirstEnv+"="+marker, "LOCALLM_TEST_WAIT_DESCENDANT=1")
+	// Потомок первой инструкции — PID из маркера; он должен быть среди процессов job запуска (а не только conhost.exe).
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawned, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+	if !testutil.ProcessAlive(child) || !slices.Contains(desc, spawned) {
+		t.Fatalf("child %d, descendants %v, spawn-first child %d", child, desc, spawned)
+	}
+	h := holdProcess(t, spawned) // дескриптор до проверки завершения: PID не переиспользуется
+	if handleExited(h, 0) {
+		t.Fatalf("spawn-first child %d is not running", spawned)
 	}
 	killHostAndWaitChild(t, host, child)
+	if !handleExited(h, 2*time.Second) {
+		t.Fatalf("spawn-first child %d survived its host", spawned)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for _, pid := range desc { // потомок fakeupstream и conhost.exe его консоли
+		for testutil.ProcessAlive(pid) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if testutil.ProcessAlive(pid) {
+			t.Fatalf("descendant %d survived its host", pid)
+		}
+	}
 }
 
+// Неисполняемый файл llama-server.exe: Prepare его принимает (обычный файл в папке рантайма), CreateProcess отказывает.
 func TestSpawnFailureDoesNotOwnProcess(t *testing.T) {
 	s, m := newTestSupervisor(t)
-	s.cfg.Llama.ServerExe = `C:\does-not-exist\llama-server.exe`
+	exe := filepath.Join(t.TempDir(), "llama-server.exe")
+	if err := os.WriteFile(exe, []byte("not an executable"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.RT = config.LlamaRuntimeSpec(exe, nil)
+	if !m.RT.Available {
+		t.Fatal("RT must be available")
+	}
 	_, err := s.Start(context.Background(), m)
 	var le *LoadError
 	if !errors.As(err, &le) || le.Reason != "spawn" || le.ExitCode != -1 || s.Status().Running {
@@ -325,7 +398,7 @@ func TestSpawnFailureDoesNotOwnProcess(t *testing.T) {
 
 func TestCancelledPortWaitDoesNotSpawn(t *testing.T) {
 	s, m := newTestSupervisor(t)
-	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(s.cfg.Llama.Port)))
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(s.host.Port)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,14 +418,14 @@ func TestCancelledStopKeepsProcessOwned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.terminate = func(*os.Process) error { return nil }
+	s.terminate = func(*proc) error { return nil }
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	start := time.Now()
 	if err := s.Stop(ctx); !errors.Is(err, scheduler.ErrStopUnconfirmed) {
 		t.Fatalf("cancelled Stop: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed >= s.cfg.Llama.StopTimeout {
+	if elapsed := time.Since(start); elapsed >= s.stopTimeout {
 		t.Fatalf("cancelled Stop took %s, want less than StopTimeout", elapsed)
 	}
 	if !s.Status().Running || !testutil.ProcessAlive(up.PID) {
@@ -402,20 +475,6 @@ func TestArgumentValuesDoNotReachLogsOrFailure(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(lines, "\n"), "[redacted]") {
 		t.Fatal("test did not exercise redaction")
-	}
-}
-
-func TestChildEnvFiltersLlamaSettings(t *testing.T) {
-	env := []string{
-		"PATH=C:\\tools", "LLAMA_API_KEY=private-key", "llama_api_key=lower-key", "LlAmA_ApI_KeY=mixed-key",
-		"LLAMA_ARG_HOST=0.0.0.0", "llama_arg_port=9000", "LlAmA_ArG_API_KEY=another-key", "LLAMA_ARG_=value",
-		"TEMP=C:\\temp", "LLAMA_API_KEY_FILE=keep", "LLAMA_ARG=keep", "LLAMA_ARGX=keep", "MY_LLAMA_ARG_MODEL=keep=all",
-	}
-	want := []string{
-		"PATH=C:\\tools", "TEMP=C:\\temp", "LLAMA_API_KEY_FILE=keep", "LLAMA_ARG=keep", "LLAMA_ARGX=keep", "MY_LLAMA_ARG_MODEL=keep=all",
-	}
-	if !reflect.DeepEqual(childEnv(env), want) {
-		t.Fatal("child environment must remove llama overrides case-insensitively and preserve other entries")
 	}
 }
 
@@ -528,7 +587,7 @@ func TestReadLinesDrainsLongOutputAndRedactsBeforeTruncation(t *testing.T) {
 	if err := <-written; err != nil {
 		t.Fatal(err)
 	}
-	lines := b.Last(10)
+	_, lines := b.Snapshot(10)
 	if len(lines) != 3 || lines[2] != "last" || strings.Contains(lines[0], secret[:5]) {
 		t.Fatalf("long output was not safely drained: lengths %d", len(lines))
 	}
@@ -556,10 +615,32 @@ func TestHealthContinuesOnUnexpectedStatusAndLogsOnce(t *testing.T) {
 	u, _ := url.Parse(srv.URL)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.waitReady(ctx, &proc{exited: make(chan struct{})}, u); err != nil {
+	if err := s.waitReady(ctx, &proc{exited: make(chan struct{}), cleaned: make(chan struct{})}, u, false); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() != 4 || strings.Count(log.String(), "unexpected /health answer") != 1 {
 		t.Fatalf("health calls=%d log=%s", calls.Load(), log.String())
+	}
+}
+
+// Q19: имя перепривязано к другому виду, а запуск не удался (CreateProcess отказал) — последние строки буфера всё
+// ещё от прежнего процесса Strata, и вид буфера прежний.
+func TestFailedSpawnKeepsBufferKind(t *testing.T) {
+	s, m := newTestSupervisor(t)
+	buf := newRingBuffer(100)
+	buf.Add("--- start strata pid=1 ---")
+	buf.kind = config.KindStrata
+	s.bufs[m.ID], s.last = buf, m.ID
+	exe := filepath.Join(t.TempDir(), "llama-server.exe")
+	if err := os.WriteFile(exe, []byte("not an executable"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.RT = config.LlamaRuntimeSpec(exe, nil)
+	if _, err := s.Start(context.Background(), m); err == nil {
+		t.Fatal("spawn of a non-executable file succeeded")
+	}
+	if name, kind, lines, ok := s.LogsOf("", 10); !ok || name != m.ID || kind != config.KindStrata ||
+		len(lines) != 1 || lines[0] != "--- start strata pid=1 ---" {
+		t.Fatalf("LogsOf after the failed start: %q %q %q %v", name, kind, lines, ok)
 	}
 }

@@ -2,6 +2,7 @@
 package fakeupstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +11,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,15 +34,21 @@ type Options struct {
 	Status       int
 	RetryAfter   int
 	ShouldRetry  string
+	RequestLog   string // не пусто — каждый POST записывается строкой JSON в этот файл (RequestsEnv)
 }
 
 type Config struct {
-	Listen  string
-	Options Options
+	Listen     string
+	Options    Options
+	StrataMode bool
+	Strata     StrataOptions
 }
 
-// ParseFlags разбирает флаги §14.3. Неизвестный флаг — ошибка.
+// ParseFlags разбирает флаги §14.3 (режим llama) или §15.2 (режим strata). Неизвестный флаг — ошибка.
 func ParseFlags(args []string, errOut io.Writer) (Config, error) {
+	if isStrataArgs(args) {
+		return parseStrataFlags(args, errOut)
+	}
 	fs := flag.NewFlagSet("fakeupstream", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var c Config
@@ -94,6 +103,68 @@ func ParseFlags(args []string, errOut io.Writer) (Config, error) {
 	return c, nil
 }
 
+func isStrataArgs(args []string) bool {
+	for i, a := range args {
+		if a == "--engine=strata" {
+			return true
+		}
+		if a == "--engine" && i+1 < len(args) && args[i+1] == "strata" {
+			return true
+		}
+		if (a == "-m" || a == "--m") && i+1 < len(args) && args[i+1] == "serve.server" {
+			return true
+		}
+		if a == "-m=serve.server" || a == "--m=serve.server" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseStrataFlags(args []string, errOut io.Writer) (Config, error) {
+	fs := flag.NewFlagSet("fakeupstream", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	var mVal, engine, cfgPath, host string
+	var port, parallel int
+	fs.StringVar(&mVal, "m", "", "Python module (serve.server)")
+	fs.StringVar(&engine, "engine", "", "engine kind (strata)")
+	fs.StringVar(&cfgPath, "config", "", "derived config path")
+	fs.StringVar(&host, "host", "127.0.0.1", "listen host")
+	fs.IntVar(&port, "port", 8080, "listen port")
+	fs.IntVar(&parallel, "parallel", 1, "parallel slots")
+	if err := fs.Parse(args); err != nil {
+		return Config{}, err
+	}
+	validationError := func(err error) (Config, error) {
+		fmt.Fprintln(fs.Output(), "fakeupstream:", err)
+		return Config{}, err
+	}
+	if fs.NArg() > 0 {
+		return validationError(fmt.Errorf("unexpected arguments: %q", fs.Args()))
+	}
+	if mVal != "serve.server" {
+		return validationError(errors.New("strata mode requires -m serve.server"))
+	}
+	if engine != "strata" {
+		return validationError(errors.New("strata mode requires --engine strata"))
+	}
+	if cfgPath == "" {
+		return validationError(errors.New("strata mode requires --config"))
+	}
+	if parallel < 1 {
+		return validationError(errors.New("--parallel must be >= 1"))
+	}
+	return Config{
+		Listen:     net.JoinHostPort(host, strconv.Itoa(port)),
+		StrataMode: true,
+		Strata: StrataOptions{
+			ConfigPath: cfgPath,
+			Parallel:   parallel,
+			RawArgs:    slices.Clone(args),
+		},
+	}, nil
+}
+
 // Server — http.Handler фейкового llama-server. Отсчёт --loading идёт от New.
 type Server struct {
 	o     Options
@@ -120,6 +191,14 @@ func New(o Options, log io.Writer) *Server {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	begin := time.Now()
+	if s.o.RequestLog != "" && r.Method == http.MethodPost {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		s.logMu.Lock()
+		_ = appendJSON(s.o.RequestLog, map[string]any{"pid": os.Getpid(), "method": r.Method, "path": r.URL.Path,
+			"content_length": r.ContentLength, "body": string(bodyBytes)})
+		s.logMu.Unlock()
+	}
 	rec := &recorder{ResponseWriter: w, status: http.StatusOK}
 	s.route(rec, r)
 	s.logMu.Lock()
@@ -223,6 +302,9 @@ func (s *Server) chunk(chat bool, i int) map[string]any {
 
 // Run слушает c.Listen и обслуживает запросы до отмены ctx. --fail-load и --crash-after вызывают exit.
 func Run(ctx context.Context, c Config, stdout, stderr io.Writer, exit func(int)) error {
+	if c.StrataMode {
+		return runStrata(ctx, c, stdout, stderr, exit)
+	}
 	ln, err := net.Listen("tcp", c.Listen)
 	if err != nil {
 		return err

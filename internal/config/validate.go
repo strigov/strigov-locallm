@@ -80,17 +80,12 @@ func validate(c *Config) []error {
 		add("server.state_file: %q must be an absolute path", c.Server.StateFile)
 	}
 
-	if c.Llama.ServerExe == "" {
-		add("llama.server_exe: required")
-	} else {
-		checkFile(&errs, "llama.server_exe", c.Llama.ServerExe)
-	}
+	// llama.server_exe проверяет loadModels: он нужен только документу версии 1 и режиму legacy (§5.4 v3).
 	if c.Llama.Port < 1024 || c.Llama.Port > 65535 {
 		add("llama.port: %d is out of range 1024..65535", c.Llama.Port)
 	} else if c.Llama.Port == listenPort {
 		add("llama.port: %d must differ from the server.listen port", c.Llama.Port)
 	}
-	checkArgs(&errs, "llama.default_args", c.Llama.DefaultArgs)
 	durRange(&errs, "llama.load_timeout", c.Llama.LoadTimeout, 10*time.Second, 0)
 	durRange(&errs, "llama.stop_timeout", c.Llama.StopTimeout, time.Second, 60*time.Second)
 	intRange(&errs, "llama.log_lines", int64(c.Llama.LogLines), 100, 100000)
@@ -121,15 +116,14 @@ func validate(c *Config) []error {
 	if !filepath.IsAbs(c.ModelsFile) {
 		add("models_file: %q must be an absolute path", c.ModelsFile)
 	}
-	c.ModelsDirs = checkModelsDirs(&errs, &c.Warnings, c.ModelsDirs)
-
+	// llama.default_args и models_dirs проверяет parse отдельно (Q2): они нужны только версии 1 и legacy.
 	return errs
 }
 
 // checkFile: абсолютный путь к существующему файлу. true — проверка пройдена.
 func checkFile(errs *[]error, field, p string) bool {
 	if !filepath.IsAbs(p) {
-		*errs = append(*errs, FieldError{field, fmt.Sprintf(`%q must be an absolute path (C:\... or \\server\share\...)`, p)})
+		*errs = append(*errs, FieldError{field, fmt.Sprintf("%q %s", p, msgAbsPath)})
 		return false
 	}
 	st, err := os.Stat(p)
@@ -141,7 +135,7 @@ func checkFile(errs *[]error, field, p string) bool {
 		*errs = append(*errs, FieldError{field, fmt.Sprintf("%q is a directory, not a file", p)})
 		return false
 	}
-	return true
+	return checkRegular(errs, field, p, st)
 }
 
 // checkModelPath — путь модели (MVP §5.3 п. 3–4): абсолютный путь к существующему файлу .gguf, все шарды на месте.
@@ -172,7 +166,7 @@ func checkFileValueFree(errs *[]error, field, p string) bool {
 		return false
 	}
 	if !filepath.IsAbs(p) {
-		return fail(`must be an absolute path (C:\... or \\server\share\...)`)
+		return fail(msgAbsPath)
 	}
 	st, err := os.Stat(p)
 	if err != nil {
@@ -181,7 +175,7 @@ func checkFileValueFree(errs *[]error, field, p string) bool {
 	if st.IsDir() {
 		return fail("is a directory, not a file")
 	}
-	return true
+	return checkRegular(errs, field, p, st)
 }
 
 // checkModelsDirs — корни models_dirs (§5.2 спецификации v2): абсолютный путь; существует, но не каталог — ошибка;
@@ -325,6 +319,12 @@ func fileArgRefs(args []string) (refs []fileArgRef, missing []int) {
 }
 
 func checkArgs(errs *[]error, field string, args []string) {
+	checkArgsFiles(errs, field, args, true)
+}
+
+// checkArgsFiles — checkArgs; files == false — без проверки существования файлов файловых флагов (Q4: default_args
+// рантайма, недоступного при сборке каталога), форма значения (абсолютный путь) проверяется.
+func checkArgsFiles(errs *[]error, field string, args []string, files bool) {
 	for i, raw := range args {
 		at := fmt.Sprintf("%s[%d]", field, i)
 		// Форма --flag=value запрещена: отвергается любой аргумент, который начинается с '-' и содержит '='
@@ -351,7 +351,11 @@ func checkArgs(errs *[]error, field string, args []string) {
 		*errs = append(*errs, FieldError{fmt.Sprintf("%s[%d]", field, i), "flag " + normalizeFlag(args[i]) + " needs a file path"})
 	}
 	for _, r := range refs {
-		checkFileArg(errs, fmt.Sprintf("%s[%d]", field, r.Index), r.Flag, r.Value)
+		if files {
+			checkFileArg(errs, fmt.Sprintf("%s[%d]", field, r.Index), r.Flag, r.Value)
+		} else if !filepath.IsAbs(r.Value) {
+			*errs = append(*errs, FieldError{fmt.Sprintf("%s[%d]", field, r.Index), r.Flag + ": value must be an absolute path"})
+		}
 	}
 }
 

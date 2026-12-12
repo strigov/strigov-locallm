@@ -48,9 +48,21 @@ func (c *Controller) putLocked(a Actor, ifMatch string, doc *config.ModelsDoc) (
 	if diskETag != ifMatch {
 		return SaveResult{}, c.rejected(a, "put", &config.ChangedError{Path: cfg.ModelsFile, ETag: diskETag})
 	}
-	ref := cfg.ModelsDoc // шаг 5: опорный документ PV8
+	ref := cfg.ModelsDoc // шаг 5: опорный документ PV8 — с диска или из live, вместе с Version и Implicit (ПР6)
 	if disk, errs := cfg.WithModelsFile(data, exists); errs == nil {
 		ref = disk.ModelsDoc
+	}
+	if d := config.CompleteV2Form(ref, doc); d != nil { // шаг 5a: форма v2 тела (ПР5)
+		return SaveResult{}, c.rejected(a, "put", &InvalidError{Details: d})
+	}
+	if !a.Local {
+		// Удалённая сессия видит рантайм llama с раскрытыми %VAR% из llama.server_exe как записано (Q23) и возвращает
+		// его так же: маска — не новое значение (R24). Переход с версии 1 пишет запись неявного рантайма сам хост.
+		config.UnmaskRuntimes(cfg, ref, doc)
+	}
+	sameRuntimes := config.SameRuntimes(ref, doc)
+	if !sameRuntimes && !a.Local { // шаг 5b: рантаймы меняет только сессия с ПК (PV9, ПР7)
+		return SaveResult{}, c.rejected(a, "put", ErrLocalOnly)
 	}
 	// Шаг 6. Сначала правила панели: WithModels делает os.Stat новых путей, а путь панели к чужому тому не должен
 	// трогать сеть (F4-D2 ledger первого плана). Ошибки MVP появятся, когда значения пройдут правила панели.
@@ -70,12 +82,15 @@ func (c *Controller) putLocked(a Actor, ifMatch string, doc *config.ModelsDoc) (
 		return SaveResult{}, c.rejected(a, "put", &DefaultError{Model: cfg.Swap.DefaultModel})
 	}
 	c.beforeReconfigure()
-	if err := c.sched.Reconfigure(next.Models, true); err != nil { // шаг 8: RC0 в автомате
+	// Шаг 8: RC0 в автомате. Имена запуска несут описание рантайма (§4.4), поэтому загрузка между шагами 8 и 10
+	// запускается по новому описанию, хотя live ещё прежний.
+	if err := c.sched.Reconfigure(next.Models, true); err != nil {
 		return SaveResult{}, c.rejected(a, "put", err)
 	}
+	c.afterReconfigure()
 	etag, backup, err := c.writeFile(cfg.ModelsFile, encoded, diskETag) // шаг 9
 	if err != nil {
-		rerr := c.sched.Reconfigure(cfg.Models, false) // откат: прежний каталог без проверки занятости
+		rerr := c.sched.Reconfigure(cfg.Models, false) // откат: прежние имена с прежними описаниями
 		c.log.Error("models file write failed", "file", cfg.ModelsFile, "err", err, "rolled_back", rerr == nil)
 		var ce *config.ChangedError
 		if errors.As(err, &ce) {
@@ -84,8 +99,14 @@ func (c *Controller) putLocked(a Actor, ifMatch string, doc *config.ModelsDoc) (
 		return SaveResult{}, &WriteError{Err: err}
 	}
 	next.ModelsETag = etag
-	c.apply(a, "put", cfg, next, backup) // шаг 10
-	return c.result(next), nil           // шаг 11
+	c.apply(a, "put", cfg, next, backup) // шаг 10: live.Store — прежние списки смещений без ссылок освобождаются
+	c.logCatalogFiles(next)
+	if !sameRuntimes {
+		added, removed, changed := config.DiffRuntimes(ref, next.ModelsDoc)
+		c.log.Info("runtimes changed", "actor", a.Kind, "added", strings.Join(added, ","), "removed", strings.Join(removed, ","),
+			"changed", strings.Join(changed, ","))
+	}
+	return c.result(next), nil // шаг 11
 }
 
 // ReloadModels — «Применить файл» (§9.5): файл проверяется как при старте, включая CheckDefault, без правил панели;
@@ -103,7 +124,7 @@ func (c *Controller) ReloadModels(a Actor) (SaveResult, error) {
 		c.log.Warn("models file read failed", "file", cfg.ModelsFile, "err", err)
 		return SaveResult{}, c.rejected(a, "reload", &InvalidError{Details: []config.FieldError{{Field: "models_file", Message: "cannot read the file"}}})
 	}
-	next, d := cfg.WithModelsFile(data, exists)
+	next, d := cfg.WithModelsFile(data, exists) // и при прежнем ETag: списки смещений и доступность читаются заново (§5.8)
 	if d != nil {
 		return SaveResult{}, c.rejected(a, "reload", &InvalidError{Details: d})
 	}
@@ -111,7 +132,23 @@ func (c *Controller) ReloadModels(a Actor) (SaveResult, error) {
 		return SaveResult{}, c.rejected(a, "reload", err)
 	}
 	c.apply(a, "reload", cfg, next, "")
+	c.logCatalogFiles(next)
 	return c.result(next), nil
+}
+
+// logCatalogFiles — строки журнала §14 v3 о собранном каталоге: bias list loaded по прочитанным файлам списков
+// (без содержимого) и runtime available / unavailable по рантаймам.
+func (c *Controller) logCatalogFiles(next *config.Config) {
+	for _, b := range next.BiasLists {
+		c.log.Info("bias list loaded", "file", b.File, "entries", b.Entries, "bytes", b.Bytes)
+	}
+	for _, r := range next.RuntimeLogs() {
+		if r.Available {
+			c.log.Info("runtime available", r.Fields...)
+		} else {
+			c.log.Warn("runtime unavailable", r.Fields...)
+		}
+	}
 }
 
 // Migrate — перенос моделей в models.yaml (§5.8). Ошибки: config.ErrAlreadyMigrated; прочие — *WriteError с
@@ -177,8 +214,8 @@ func (c *Controller) result(next *config.Config) SaveResult {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.warnTimeout)
 	defer cancel()
-	for _, w := range docWarnings(ctx, c.cache, next) {
-		r.Warnings = append(r.Warnings, w...)
+	for _, m := range c.checkModels(ctx, next) {
+		r.Warnings = append(r.Warnings, m.warnings...)
 	}
 	return r
 }
@@ -236,6 +273,8 @@ func codeOf(err error) string {
 		return "models_not_migrated"
 	case errors.Is(err, ErrIfMatchRequired):
 		return "if_match_required"
+	case errors.Is(err, ErrLocalOnly):
+		return "local_session_required"
 	case errors.Is(err, config.ErrAlreadyMigrated):
 		return "already_migrated"
 	}

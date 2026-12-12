@@ -65,7 +65,7 @@ func TestRunSecondInstanceNoAnswerExits6(t *testing.T) {
 	if len(f.dialogs) != 1 || f.dialogs[0] != want || !strings.Contains(f.stderr.String(), "did not answer within 200ms (exit code 6)") {
 		t.Fatalf("dialogs %q, stderr %q", f.dialogs, f.stderr.String())
 	}
-	if log := readFile(t, filepath.Join(os.Getenv("LOCALAPPDATA"), "locallm", "logs", "host.log")); !strings.Contains(log, "exit_code=6") {
+	if log, _ := failLog(t, filepath.Join(os.Getenv("LOCALAPPDATA"), "locallm", "logs")); !strings.Contains(log, "exit_code=6") {
 		t.Fatalf("fallback log: %s", log)
 	}
 }

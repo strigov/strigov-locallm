@@ -19,9 +19,25 @@ type PanelError struct {
 func (e *PanelError) Error() string { return "cannot open the browser: " + e.Err.Error() }
 func (e *PanelError) Unwrap() error { return e.Err }
 
+// ErrUnknownPanelTarget — OpenPanelAt с целью вне списка §12.2; браузер не открывается.
+var ErrUnknownPanelTarget = errors.New(`unknown panel target: only "", "runtimes" and "add-runtime" are allowed`)
+
+// panelTargets — переходы панели, которые принимает OpenPanelAt (§12.2, §4.3 v3).
+var panelTargets = map[string]bool{"": true, "runtimes": true, "add-runtime": true}
+
 // OpenPanel — §9.4: одноразовый код и браузер на http://<server.listen>/ui/#otp=<код>[&lang=<язык трея>] (решение S9:
 // фрагмент доходит до страницы). Код не попадает ни в журнал, ни в текст ошибки.
 func (c *Controller) OpenPanel() error {
+	return c.OpenPanelAt("")
+}
+
+// OpenPanelAt — OpenPanel с переходом на экран (§12.2 v3): http://<server.listen>/ui/#otp=<код>[&lang=<язык трея>]
+// [&go=<target>]; go — последним параметром фрагмента и только при непустом target. target — "", "runtimes" или
+// "add-runtime"; другое — ErrUnknownPanelTarget до выпуска кода и без браузера.
+func (c *Controller) OpenPanelAt(target string) error {
+	if !panelTargets[target] {
+		return ErrUnknownPanelTarget
+	}
 	if c.auth == nil || c.openURL == nil {
 		return ErrPanelUnavailable
 	}
@@ -29,13 +45,16 @@ func (c *Controller) OpenPanel() error {
 	if err != nil {
 		return err
 	}
-	target := base + "#otp=" + c.auth.MintOTP(c.now())
+	addr := base + "#otp=" + c.auth.MintOTP(c.now())
 	if c.lang != nil {
 		if l := c.lang(); l != "" {
-			target += "&lang=" + url.QueryEscape(l)
+			addr += "&lang=" + url.QueryEscape(l)
 		}
 	}
-	if err := c.openURL(target); err != nil {
+	if target != "" {
+		addr += "&go=" + target
+	}
+	if err := c.openURL(addr); err != nil {
 		return &PanelError{URL: base, Err: err}
 	}
 	return nil

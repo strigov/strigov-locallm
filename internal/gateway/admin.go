@@ -80,20 +80,20 @@ func (s *server) statusBody(ctx context.Context, sn *scheduler.Snapshot, now tim
 // apiSwap — POST /api/swap: явная синхронная пересадка (§9.5); cooldown и max_queue не действуют (A1a).
 // Обрыв клиента намерение не отменяет: WaiterGone снимает только ожидающего.
 func (s *server) apiSwap(w http.ResponseWriter, r *http.Request) {
-	model, _, ok := s.requestModel(w, r)
+	res, _, ok := s.requestModel(w, r)
 	if !ok {
 		return
 	}
 	waitCtx, cancel := context.WithTimeout(r.Context(), s.cfg.Swap.WaitTimeout)
-	lease, err := s.sched.Acquire(waitCtx, model, true)
+	lease, err := s.sched.Acquire(waitCtx, res.launch, true)
 	cancel()
 	if err != nil {
-		s.reject(w, r, model, err)
+		s.reject(w, r, res.req, err)
 		return
 	}
 	lease.Release()
 	noteWait(r, lease.Waited)
-	writeJSON(w, http.StatusOK, map[string]any{"model": model, "state": "ready", "waited_ms": lease.Waited.Milliseconds()})
+	writeJSON(w, http.StatusOK, map[string]any{"model": res.launch, "state": "ready", "waited_ms": lease.Waited.Milliseconds()})
 }
 
 // apiUnload — POST /api/unload: тело не читается как команда (пустое или {}), но проходит проверки §9.1
@@ -111,17 +111,30 @@ func (s *server) apiUnload(w http.ResponseWriter, r *http.Request) {
 
 // apiLogs — GET /api/logs?model=&tail= (§9.5): model только из конфига, tail ограничен llama.log_lines.
 func (s *server) apiLogs(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	model := q.Get("model")
-	if model == "" {
-		model = s.sched.Snapshot().Current // "" — LogSource берёт последнюю запускавшуюся модель
-	} else {
-		cfg := s.live.Load()
-		if _, ok := cfg.Model(model); !ok {
-			writeAPIError(w, errModelNotFound(model, cfg.ModelIDs()))
-			return
-		}
+	if model, ok := s.logsModel(w, r); ok {
+		_, _, lines := s.logTail(r, model)
+		writeLogLines(w, lines)
 	}
+}
+
+// logsModel — имя запуска запроса журнала (разрешается один раз): ?model= из текущего каталога (включая варианты),
+// без него — текущая модель автомата ("" — LogSource берёт последнюю запускавшуюся). Неизвестное имя — 404, ok false.
+func (s *server) logsModel(w http.ResponseWriter, r *http.Request) (model string, ok bool) {
+	model = r.URL.Query().Get("model")
+	if model == "" {
+		return s.sched.Snapshot().Current, true
+	}
+	res, ok := s.resolveModel(w, r, model)
+	if !ok {
+		return "", false
+	}
+	return res.launch, true
+}
+
+// logTail — хвост буфера вывода model (?tail=, не больше llama.log_lines); name и kind — имя буфера (model "" —
+// последняя запускавшаяся) и вид процесса от того же источника (LogSource.LogsOf); kind "" — буфера нет.
+func (s *server) logTail(r *http.Request, model string) (name, kind string, lines []string) {
+	q := r.URL.Query()
 	tail := 200
 	if n, err := strconv.Atoi(q.Get("tail")); err == nil && n > 0 {
 		tail = n
@@ -129,10 +142,15 @@ func (s *server) apiLogs(w http.ResponseWriter, r *http.Request) {
 	if limit := s.cfg.Llama.LogLines; limit > 0 && tail > limit {
 		tail = limit
 	}
-	var lines []string
-	if s.logs != nil {
-		lines, _ = s.logs.Logs(model, tail)
+	if s.logs == nil { // источника вывода нет: хвост пуст, имя — запрошенное
+		return model, "", nil
 	}
+	name, kind, lines, _ = s.logs.LogsOf(model, tail)
+	return name, kind, lines
+}
+
+// writeLogLines — тело ответа журнала: строки text/plain.
+func writeLogLines(w http.ResponseWriter, lines []string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	for _, l := range lines {

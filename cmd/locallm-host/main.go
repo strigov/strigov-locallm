@@ -30,7 +30,7 @@ import (
 	"github.com/strigov/strigov-locallm/internal/vram"
 )
 
-var version = "dev" // -ldflags "-X main.version=0.2.4"
+var version = "dev" // -ldflags "-X main.version=0.4.0"
 
 // instanceWait — сколько второй экземпляр ждёт ответа первого (§11.5); тесты уменьшают.
 var instanceWait = 10 * time.Second
@@ -45,8 +45,13 @@ type sys struct {
 	backend  func(cfg *config.Config, log *slog.Logger) (scheduler.Backend, gateway.LogSource)
 	instance func(name string) (inst *desktop.Instance, first bool, err error) // шаг 1a (§11.5)
 	openURL  func(log *slog.Logger, url string) error                          // браузер (§11.3)
-	tray     func(h *host) error                                               // шаг 10: значок в главном потоке; nil — без трея
-	testQuit func(quit func())                                                 // сквозные тесты: штатный выход без трея (fault_e2e.go)
+	// pickFolder — диалог выбора папки на ПК (§12.3, POST /api/admin/browse); nil — browse отвечает ошибкой.
+	pickFolder   func(ctx context.Context, start string) (string, error)
+	tray         func(h *host) error // шаг 10: значок в главном потоке; nil — без трея
+	watchSignals func(h *host)       // POSIX: штатная остановка и без окна браузера
+	testQuit     func(quit func())   // сквозные тесты: штатный выход без трея (fault_e2e.go)
+	// afterReconfigure — шов контроллера между шагами 8 и 9 PUT (H34 (б), fault_e2e.go); nil — нет.
+	afterReconfigure func(sched *scheduler.Scheduler) func()
 
 	confirm    func(text string) bool                    // окно «Да/Нет» из трея (§11.2)
 	openFile   func(log *slog.Logger, path string) error // Блокнот (§11.3)
@@ -57,28 +62,29 @@ type sys struct {
 }
 
 func defaultSys() sys {
-	return sys{
+	s := sys{
 		stderr:   os.Stderr,
+		openURL:  func(*slog.Logger, string) error { return control.ErrPanelUnavailable },
 		enterJob: supervisor.EnterJob,
 		detect:   vram.Detect,
-		dialog:   showDialog,
 		exit:     os.Exit,
 		backend: func(cfg *config.Config, log *slog.Logger) (scheduler.Backend, gateway.LogSource) {
 			sup := supervisor.New(cfg, log)
 			return sup, sup
 		},
-		instance:   desktop.AcquireInstance,
-		openURL:    desktop.OpenURL,
-		tray:       runTray,
-		confirm:    confirmDialog,
-		openFile:   desktop.OpenFile,
-		openFolder: desktop.OpenFolder,
-		lang:       func() i18n.Lang { return i18n.Startup(i18n.DefaultPath()) },
-		saveLang:   func(l i18n.Lang) error { return i18n.Save(i18n.DefaultPath(), l) },
+		instance: desktop.AcquireInstance,
+		lang:     func() i18n.Lang { return i18n.Startup(i18n.DefaultPath()) },
+		saveLang: func(l i18n.Lang) error { return i18n.Save(i18n.DefaultPath(), l) },
 	}
+	configureDesktop(&s)
+	return s
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println(version)
+		return
+	}
 	s := defaultSys()
 	applyFaults(&s)
 	os.Exit(run(os.Args[1:], s))
@@ -119,6 +125,7 @@ func run(args []string, s sys) int {
 	fs := flag.NewFlagSet("locallm-host", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	cfgPath := fs.String("config", config.DefaultConfigPath(), "path to locallm.yaml")
+	initConfig := fs.Bool("init", false, "create a loopback-only config if missing")
 	logStderr := fs.Bool("log-stderr", false, "also write the log to stderr")
 	noTray := fs.Bool("no-tray", false, "do not create the tray icon (tests and debugging)")
 	fs.BoolVar(&h.noDialog, "no-dialog", h.noDialog, "never show a message box")
@@ -140,6 +147,11 @@ func run(args []string, s sys) int {
 	if inst != nil {
 		defer inst.Close()
 	}
+	if *initConfig {
+		if err := createInitialConfig(*cfgPath); err != nil {
+			return h.startFail(2, fmt.Errorf("initialize config: %w", err))
+		}
+	}
 	cfg, err := config.Load(*cfgPath) // шаг 2
 	if err != nil {
 		return h.startFail(2, err) // config.Load уже начинает текст с «config <путь>:»
@@ -150,12 +162,17 @@ func run(args []string, s sys) int {
 		return h.startFail(2, fmt.Errorf("log %s: %w", cfg.Logging.Dir, err))
 	}
 	defer closer.Close()
-	h.log, h.logPath, h.cfg = log, filepath.Join(cfg.Logging.Dir, "host.log"), cfg
+	// h.cfg — настройки без каталога: списки смещений старта не живут дольше каталога (Q7)
+	h.log, h.logPath, h.cfg = log, filepath.Join(cfg.Logging.Dir, "host.log"), cfg.Settings()
 	if instErr != nil { // §11.5: хост работает без защиты от второго экземпляра
 		log.Warn("single instance check is unavailable; running without it", "err", instErr)
 	}
 	// Паника или фатальная ошибка runtime пишется в crash.log: у сборки без консоли stderr пропадает.
-	if cf, err := logging.OpenCrashFile(cfg.Logging.Dir, 1<<20); err != nil {
+	cf, preserved, err := logging.OpenCrashFile(cfg.Logging.Dir, 1<<20)
+	for _, bak := range preserved { // П1 (§6.2): файл с несколькими именами не дописывается
+		log.Warn("crash log had another name; preserved as backup", "path", bak)
+	}
+	if err != nil {
 		log.Warn("crash output is unavailable", "err", err)
 	} else {
 		if err := debug.SetCrashOutput(cf, debug.CrashOptions{}); err != nil {
@@ -167,6 +184,16 @@ func run(args []string, s sys) int {
 	}
 	for _, w := range cfg.Warnings { // §5.2 спецификации v2: например, недоступный каталог models_dirs
 		log.Warn("config warning", "detail", w)
+	}
+	for _, b := range cfg.BiasLists { // §14 v3: прочитанные файлы списков смещений, без содержимого
+		log.Info("bias list loaded", "file", b.File, "entries", b.Entries, "bytes", b.Bytes)
+	}
+	for _, r := range cfg.RuntimeLogs() { // §14 v3: по строке на рантайм каталога
+		if r.Available {
+			log.Info("runtime available", r.Fields...)
+		} else {
+			log.Warn("runtime unavailable", r.Fields...)
+		}
 	}
 	if err := s.enterJob(); err != nil { // шаг 4: KILL_ON_JOB_CLOSE и BREAKAWAY_OK (§7.1)
 		return h.startFail(3, fmt.Errorf("job object: %w", err))
@@ -187,15 +214,29 @@ func run(args []string, s sys) int {
 		return h.startFail(5, fmt.Errorf("vram: %w", err))
 	}
 	backend, logs := s.backend(cfg, log) // шаг 7
-	live := config.NewLive(cfg)          // каталог на ходу меняет контроллер (§4.4 v2)
+	if s.watchSignals != nil {
+		// POSIX has no kill-on-close job. A load may still be in flight when
+		// the controller releases the HTTP server, even on a clean shutdown.
+		defer func() {
+			cancel()
+			if err := backend.Stop(context.Background()); err != nil {
+				log.Error("backend shutdown failed", "err", err)
+			}
+		}()
+	}
+	live := config.NewLive(cfg) // каталог на ходу меняет контроллер (§4.4 v2)
 	sched := scheduler.New(cfg, backend, probe, scheduler.Init{Paused: paused}, h.fatalRuntime, log)
 	cache := gguf.NewCache(0)
 	forget, _ := logs.(control.LogForgetter) // *supervisor.Supervisor умеет ForgetLogs
 	auth := control.NewAuth(adminKeys, log)
+	var afterReconfigure func()
+	if s.afterReconfigure != nil {
+		afterReconfigure = s.afterReconfigure(sched)
+	}
 	ctl := control.New(control.Options{Live: live, Sched: sched, Logs: forget, Cache: cache,
-		Scanner: gguf.NewScanner(cache, gguf.DefaultLimits, nil), Log: log,
+		Scanner: gguf.NewScanner(cache, gguf.DefaultLimits, nil), AfterReconfigure: afterReconfigure, Log: log,
 		Auth: auth, OpenURL: func(url string) error { return s.openURL(log, url) },
-		Lang: func() string { return string(i18n.Current()) }})
+		Lang: func() string { return string(i18n.Current()) }, PickFolder: s.pickFolder})
 	gw := gateway.New(live, sched, logs, probe, keys, log, gateway.WithAdmin(ctl, auth), gateway.WithHeaders(cache))
 	h.srv = gateway.NewHTTPServer(gw, log)
 	h.ctx, h.sched, h.probe, h.ctl, h.ctlShutdown = ctx, sched, probe, ctl, ctl.Shutdown
@@ -207,8 +248,11 @@ func run(args []string, s sys) int {
 	}
 	log.Info("locallm-host started", "version", version, "config", cfg.Path, "models", strings.Join(cfg.ModelIDs(), ","),
 		"vram.source", probe.Name(), "listen", ln.Addr().String(), "llama.port", cfg.Llama.Port, "paused", paused)
-	preloadDefault(log, cfg.Swap.DefaultModel, paused, sched.Load) // шаг 9
-	go h.serve(ln, cfg.Server.Listen)                              // шаг 10
+	if s.watchSignals != nil {
+		s.watchSignals(h)
+	}
+	preloadDefault(log, defaultLaunchName(cfg), paused, sched.Load) // шаг 9
+	go h.serve(ln, cfg.Server.Listen)                               // шаг 10
 	if inst != nil {
 		go inst.Serve(h.panelRequest)
 	}
@@ -221,6 +265,24 @@ func run(args []string, s sys) int {
 		}
 	}
 	return <-h.code
+}
+
+func createInitialConfig(path string) error {
+	if !filepath.IsAbs(path) {
+		return errors.New("--init requires an absolute config path")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(f, "server:\n  listen: 127.0.0.1:8080\n")
+	return errors.Join(err, f.Close())
 }
 
 // hasFlag — булев флаг до разбора: --no-dialog действует и при ошибке разбора флагов.
@@ -247,6 +309,15 @@ func readPaused(path string, log *slog.Logger) bool {
 	return exists && st.Paused
 }
 
+// defaultLaunchName — swap.default_model как имя запуска (§8.4 v3): имя варианта разрешается Config.Resolve в имя
+// запуска его модели; имя запуска и "" — как есть.
+func defaultLaunchName(cfg *config.Config) string {
+	if m, _, ok := cfg.Resolve(cfg.Swap.DefaultModel); ok {
+		return m.ID
+	}
+	return cfg.Swap.DefaultModel
+}
+
 // preloadDefault — шаг 9 §4.7: swap.default_model грузится, только если она задана и пауза не включена. На паузе —
 // строка журнала. Ошибка загрузки не фатальна.
 func preloadDefault(log *slog.Logger, model string, paused bool, load func(string) error) {
@@ -262,7 +333,8 @@ func preloadDefault(log *slog.Logger, model string, paused bool, load func(strin
 }
 
 // askFirst — шаг 1a §4.7 у второго экземпляра: попросить первый открыть панель (§11.5). Ответил — код 0; не ответил за
-// instanceWait — код 6 и окно на русском (§3.3). Журнал ещё не открыт: строка уходит в FallbackPath.
+// instanceWait — код 6 и окно на русском (§3.3). Журнал ещё не открыт: строка уходит в резервную диагностику
+// (logging.CreateFailLog).
 func (h *host) askFirst(inst *desktop.Instance) int {
 	defer inst.Close()
 	if inst.Ask(instanceWait) {
@@ -337,7 +409,16 @@ func (h *host) shutdown(reason string) {
 // openPanel — «Открыть панель» в трее и просьба второго экземпляра. Браузер не открылся — строка журнала и окно
 // с адресом панели без кода (§11.3). Окно — в своей горутине: ответ второму экземпляру (shown) не ждёт его закрытия.
 func (h *host) openPanel() {
-	err := h.ctl.OpenPanel()
+	h.panelOpened(h.ctl.OpenPanel())
+}
+
+// openPanelAt — пункты трея «Рантаймы и папки…» и «Добавить рантайм…» (§12.1 v3): панель с переходом на экран.
+func (h *host) openPanelAt(target string) {
+	h.panelOpened(h.ctl.OpenPanelAt(target))
+}
+
+// panelOpened — итог открытия панели: ошибка — строка журнала и окно с адресом без кода.
+func (h *host) panelOpened(err error) {
 	if err == nil {
 		return
 	}
@@ -354,14 +435,17 @@ func (h *host) panelRequest() {
 	h.openPanel()
 }
 
-// reportFail — фатальная ошибка: журнал (до его открытия — FallbackPath) и stderr; возвращает путь журнала для окна.
+// reportFail — фатальная ошибка: журнал (до его открытия — новый файл резервной диагностики, logging.CreateFailLog)
+// и stderr; возвращает путь журнала для окна.
 func (h *host) reportFail(code int, err error) string {
 	logPath := h.logPath
 	if h.log != nil {
 		h.log.Error("locallm-host failed to start", "exit_code", code, "err", err)
 	} else {
-		logPath = logging.FallbackPath()
-		if f, ferr := logging.NewRotatingFile(logPath, 10<<20, 5); ferr == nil {
+		logPath = filepath.Dir(logging.FallbackPath())
+		// Q23 (§6.2): никогда не дописывает в существующий файл — только новый host-fail-<UTC>-<pid>.log.
+		if f, ferr := logging.CreateFailLog(); ferr == nil {
+			logPath = f.Name()
 			slog.New(slog.NewTextHandler(f, nil)).Error("locallm-host failed to start", "exit_code", code, "err", err)
 			_ = f.Close()
 		}

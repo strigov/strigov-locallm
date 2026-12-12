@@ -84,7 +84,7 @@ func (c *Cache) Get(ctx context.Context, path string) (Info, error) {
 	st, err := os.Stat(canon)
 	if err != nil {
 		c.forget(path)
-		return Info{}, fmt.Errorf("stat: %w", unwrapPath(err))
+		return Info{}, fmt.Errorf("stat: %w", UnwrapPath(err))
 	}
 	key := cacheKey{path: canon, size: st.Size(), mtime: st.ModTime().UnixNano()}
 	now := c.now()

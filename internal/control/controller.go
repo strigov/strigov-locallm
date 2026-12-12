@@ -3,6 +3,7 @@
 package control
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/strigov/strigov-locallm/internal/config"
 	"github.com/strigov/strigov-locallm/internal/gguf"
+	"github.com/strigov/strigov-locallm/internal/runtime"
 	"github.com/strigov/strigov-locallm/internal/scheduler"
 )
 
@@ -26,6 +28,7 @@ const (
 type Actor struct {
 	Kind    string
 	Session string
+	Local   bool // сессия по одноразовому коду из трея или сам трей: «сессия с ПК» (§13.1 v3, ПР7)
 }
 
 // Scheduler — то, что контроллер берёт у планировщика; *scheduler.Scheduler его реализует.
@@ -51,25 +54,38 @@ type Options struct {
 	Sched   Scheduler
 	Logs    LogForgetter           // nil — буферы вывода не чистятся
 	Cache   *gguf.Cache            // nil — без info, предупреждений о заголовках и фонового чтения
-	Scanner *gguf.Scanner          // nil — Scan отдаёт пустой результат
+	Scanner *gguf.Scanner          // nil — поиск .gguf отдаёт пустой результат
 	Log     *slog.Logger           // nil — журнал отбрасывается
 	Auth    *Auth                  // nil — OpenPanel возвращает ErrPanelUnavailable
 	OpenURL func(url string) error // nil — то же; в адресе одноразовый код: реализация не пишет его в журнал и в ошибку
 	Lang    func() string          // язык трея для адреса панели (&lang=); nil или "" — без языка
+	// HeaderGet — чтение заголовка GGUF через кэш (шов тестов, ПР8): через него идут Warm, предупреждения и info.
+	// nil — пакетная переменная headerGet в момент чтения.
+	HeaderGet func(*gguf.Cache, context.Context, string) (gguf.Info, error)
+	// AfterReconfigure — шов сквозных тестов (H34 (б)): вызывается в PUT после шага 8 (Reconfigure) до шага 9
+	// (запись файла). nil — ничего.
+	AfterReconfigure func()
+	// PickFolder — системный диалог выбора папки на ПК (§12.3, desktop.PickFolder): путь или "" при отмене; отмена ctx
+	// (клиент оборвал запрос) закрывает окно. nil — BrowseFolder возвращает ErrDialogUnavailable.
+	PickFolder func(ctx context.Context, start string) (string, error)
 }
 
 // Controller — §4.4. Изменения моделей сериализует modelsMu (§4.6), паузу — pauseMu; мьютексы независимы.
 type Controller struct {
-	live    *config.Live
-	sched   Scheduler
-	logs    LogForgetter
-	cache   *gguf.Cache
-	scanner *gguf.Scanner
-	log     *slog.Logger
+	live       *config.Live
+	sched      Scheduler
+	logs       LogForgetter
+	cache      *gguf.Cache
+	scanner    *gguf.Scanner
+	runScanner *runtime.RunScanner
+	log        *slog.Logger
 
-	auth    *Auth
-	openURL func(url string) error
-	lang    func() string
+	auth       *Auth
+	openURL    func(url string) error
+	lang       func() string
+	pickFolder func(ctx context.Context, start string) (string, error)
+	dialogMu   sync.Mutex // занят, пока открыт диалог выбора папки (§10.5: одновременно один)
+	headerGet  func(*gguf.Cache, context.Context, string) (gguf.Info, error)
 
 	// Точки подмены (тесты пакета).
 	now               func() time.Time
@@ -77,6 +93,7 @@ type Controller struct {
 	writeState        func(path string, st config.HostState) error
 	migrate           func(c *config.Config) (*config.Config, config.MigrateResult, error)
 	beforeReconfigure func() // между шагами 7 и 8 PUT (тест H17 (а))
+	afterReconfigure  func() // между шагами 8 и 9 PUT (H34 (б)); Options.AfterReconfigure
 	warnTimeout       time.Duration
 	shutdownPoll      time.Duration // шаг ожидания фазы в Shutdown
 
@@ -87,7 +104,9 @@ type Controller struct {
 	diskMu sync.Mutex
 	disk   diskStamp // ETag models.yaml на диске при известных размере и времени записи
 
-	usedSem chan struct{} // ёмкость 1: не больше одного расчёта used_by сразу (usedByWait)
+	checkMu sync.Mutex
+	checks  map[[3]string]*runtimeCheckCall // незавершённые проверки (вид, папка, программа) при поиске
+	usedSem chan struct{}                   // ёмкость 1: не больше одного расчёта used_by сразу (usedByWait)
 }
 
 // New — контроллер; pause_saved изначально true (state.json прочитан при старте или его нет).
@@ -97,10 +116,15 @@ func New(o Options) *Controller {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	c := &Controller{live: o.Live, sched: o.Sched, logs: o.Logs, cache: o.Cache, scanner: o.Scanner, log: log,
-		auth: o.Auth, openURL: o.OpenURL, lang: o.Lang,
+		auth: o.Auth, openURL: o.OpenURL, lang: o.Lang, headerGet: o.HeaderGet, pickFolder: o.PickFolder,
 		now: time.Now, writeFile: config.WriteFileAtomic, writeState: config.WriteState, migrate: config.Migrate,
-		beforeReconfigure: func() {}, warnTimeout: 3 * time.Second, shutdownPoll: 50 * time.Millisecond,
-		usedSem: make(chan struct{}, 1)}
+		beforeReconfigure: func() {}, afterReconfigure: o.AfterReconfigure,
+		warnTimeout: 3 * time.Second, shutdownPoll: 50 * time.Millisecond, usedSem: make(chan struct{}, 1),
+		checks:     make(map[[3]string]*runtimeCheckCall),
+		runScanner: runtime.NewRunScanner(runtime.DefaultScanLimits, nil)} // поиск run-конфигов Strata (§9)
+	if c.afterReconfigure == nil {
+		c.afterReconfigure = func() {}
+	}
 	c.pauseSaved.Store(true)
 	return c
 }

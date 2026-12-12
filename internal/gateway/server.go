@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -20,9 +21,10 @@ import (
 
 const maxBodyBytes = 32 << 20 // §9.1
 
-// LogSource — хвост вывода llama-server (реализует *supervisor.Supervisor).
+// LogSource — хвост вывода процесса модели (реализуют *supervisor.Supervisor и schedtest.Backend): вместе с хвостом —
+// имя буфера (model "" — последняя запускавшаяся) и вид процесса, писавшего его последним ("" — буфера нет).
 type LogSource interface {
-	Logs(model string, tail int) (lines []string, ok bool)
+	LogsOf(model string, tail int) (name, kind string, lines []string, ok bool)
 }
 
 type route struct {
@@ -43,11 +45,12 @@ type server struct {
 	afterGrant  func(r *http.Request) // тестовый шов G13; в хосте nil
 	ctl         *control.Controller   // nil — маршрутов /api/admin/* нет (WithAdmin не вызван)
 	auth        *control.Auth
-	hosts       map[string]bool                    // допустимые Host и Origin /api/admin/* (§9.1 v2)
-	adminRoutes map[string]map[string]adminHandler // путь → метод → обработчик
-	now         func() time.Time                   // часы входа и сессий (§9.4); тесты подменяют
-	headers     HeaderCache                        // nil — meta.n_ctx_train и meta.n_embd равны 0 (WithHeaders не вызван)
-	panel       fs.FS                              // файлы панели /ui (WithAdmin: ui.Files()); nil — /ui как в MVP
+	hosts       map[string]bool                         // допустимые Host и Origin /api/admin/* (§9.1 v2)
+	adminRoutes map[string]map[string]adminHandler      // путь → метод → обработчик
+	now         func() time.Time                        // часы входа и сессий (§9.4); тесты подменяют
+	headers     HeaderCache                             // nil — meta.n_ctx_train и meta.n_embd равны 0 (WithHeaders не вызван)
+	panel       fs.FS                                   // файлы панели /ui (WithAdmin: ui.Files()); nil — /ui как в MVP
+	refusal     func(config.RuntimeSpec) (string, bool) // отказ POST /models/load (H36): RuntimeSpec.Refusal; тесты подменяют
 }
 
 // Option — настройка шлюза при создании (WithAdmin, WithHeaders).
@@ -67,8 +70,8 @@ func newServer(live *config.Live, s *scheduler.Scheduler, logs LogSource, p vram
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	srv := &server{cfg: live.Load(), live: live, sched: s, logs: logs, probe: p, keys: keys, log: log, started: time.Now(),
-		now: time.Now}
+	srv := &server{cfg: live.Load().Settings(), live: live, sched: s, logs: logs, probe: p, keys: keys, log: log, started: time.Now(),
+		now: time.Now, refusal: config.RuntimeSpec.Refusal}
 	srv.routes = srv.fixedRoutes()
 	return srv
 }
@@ -100,9 +103,10 @@ func NewHTTPServer(h http.Handler, log *slog.Logger) *http.Server {
 
 // reqInfo — поля строки журнала доступа, которые заполняют обработчики.
 type reqInfo struct {
-	model  string
-	wait   time.Duration
-	waited bool
+	model   string
+	variant string
+	wait    time.Duration
+	waited  bool
 }
 
 type infoKey struct{}
@@ -114,7 +118,8 @@ func reqInfoOf(r *http.Request) *reqInfo {
 	return &reqInfo{}
 }
 
-func noteModel(r *http.Request, model string) { reqInfoOf(r).model = model }
+func noteModel(r *http.Request, model string)     { reqInfoOf(r).model = model }
+func noteVariant(r *http.Request, variant string) { reqInfoOf(r).variant = variant }
 
 func noteWait(r *http.Request, d time.Duration) {
 	ri := reqInfoOf(r)
@@ -183,6 +188,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if ri.model != "" {
 			attrs = append(attrs, slog.String("model", ri.model))
 		}
+		if ri.variant != "" {
+			attrs = append(attrs, slog.String("variant", ri.variant))
+		}
 		if ri.waited {
 			attrs = append(attrs, slog.Int64("wait_ms", ri.wait.Milliseconds()))
 		}
@@ -241,10 +249,17 @@ func (s *server) route(w http.ResponseWriter, r *http.Request) {
 	writeAPIError(w, errNotFound(r.Method, r.URL.Path))
 }
 
+var pathEscapes = strings.NewReplacer("%2e", ".", "%2E", ".", "%2f", "/", "%2F", "/")
+
 // hasDotSegment проверяет путь без его изменения, включая закодированные точки и разделители.
 func hasDotSegment(path string) bool {
-	path = strings.NewReplacer("%2e", ".", "%2E", ".", "%2f", "/", "%2F", "/").Replace(path)
-	for _, segment := range strings.Split(path, "/") {
+	if strings.Contains(path, "%") {
+		path = pathEscapes.Replace(path)
+	}
+	if !strings.Contains(path, ".") {
+		return false
+	}
+	for segment := range strings.SplitSeq(path, "/") {
 		if segment == "." || segment == ".." {
 			return true
 		}
@@ -289,13 +304,31 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = enc.Encode(v)
 }
 
+// readLimitedBody отказывает по Content-Length ещё до чтения, в том числе при Expect: 100-continue.
+// MaxBytesReader ограничивает фактическое число байтов независимо от заголовка.
+func readLimitedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	if r.ContentLength > limit {
+		return nil, &http.MaxBytesError{Limit: limit}
+	}
+	reader := http.MaxBytesReader(w, r.Body, limit)
+	// Для обычных запросов с известной длиной избегаем роста буфера и итоговой копии в io.ReadAll.
+	// Не резервируем десятки МиБ по одному заголовку. ReadFrom нужен запас MinRead для чтения до EOF.
+	if n := r.ContentLength; n > bytes.MinRead && n <= 1<<20 {
+		var buf bytes.Buffer
+		buf.Grow(int(n) + bytes.MinRead)
+		_, err := buf.ReadFrom(reader)
+		return buf.Bytes(), err
+	}
+	return io.ReadAll(reader)
+}
+
 // readBody — тело целиком, не больше 32 МиБ; сжатое тело — 400 (§9.1).
 func (s *server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
 		writeAPIError(w, errInvalidRequest())
 		return nil, false
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	body, err := readLimitedBody(w, r, maxBodyBytes)
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
@@ -319,22 +352,44 @@ func modelOf(body []byte) (string, bool) {
 	return v.Model, true
 }
 
-// requestModel читает тело и поле model; при ошибке ответ уже записан (400, 404, 413).
-func (s *server) requestModel(w http.ResponseWriter, r *http.Request) (model string, body []byte, ok bool) {
-	body, ok = s.readBody(w, r)
-	if !ok {
-		return "", nil, false
+type resolvedModel struct {
+	req     string             // имя из запроса (имя запуска или имя варианта)
+	launch  string             // имя запуска для автомата и супервизора
+	variant bool               // запрос шёл через вариант
+	rt      config.RuntimeSpec // рантайм имени запуска в применённом каталоге (§8.3 v3: отказ POST /models/load, H36)
+}
+
+// resolveModel разрешает имя из запроса через live.Load().Resolve (§8.3 v3) и отмечает поля журнала доступа.
+func (s *server) resolveModel(w http.ResponseWriter, r *http.Request, reqModel string) (resolvedModel, bool) {
+	cfg := s.live.Load()
+	m, v, known := cfg.Resolve(reqModel)
+	if !known {
+		writeAPIError(w, errModelNotFound(reqModel, cfg.ClientIDs()))
+		return resolvedModel{}, false
 	}
-	model, ok = modelOf(body)
+	noteModel(r, reqModel) // только имя из конфига: произвольная строка клиента в журнал не попадает
+	var isVar bool
+	if v != nil {
+		isVar = true
+		noteVariant(r, v.Name)
+	}
+	return resolvedModel{req: reqModel, launch: m.ID, variant: isVar, rt: m.RT}, true
+}
+
+// requestModel читает тело и поле model, разрешая имя варианта; при ошибке ответ уже записан (400, 404, 413).
+func (s *server) requestModel(w http.ResponseWriter, r *http.Request) (resolvedModel, []byte, bool) {
+	body, ok := s.readBody(w, r)
+	if !ok {
+		return resolvedModel{}, nil, false
+	}
+	reqModel, ok := modelOf(body)
 	if !ok {
 		writeAPIError(w, errInvalidRequest())
-		return "", nil, false
+		return resolvedModel{}, nil, false
 	}
-	cfg := s.live.Load()
-	if _, known := cfg.Model(model); !known {
-		writeAPIError(w, errModelNotFound(model, cfg.ModelIDs()))
-		return "", nil, false
+	res, ok := s.resolveModel(w, r, reqModel)
+	if !ok {
+		return resolvedModel{}, nil, false
 	}
-	noteModel(r, model) // только имя из конфига: произвольная строка клиента в журнал не попадает
-	return model, body, true
+	return res, body, true
 }

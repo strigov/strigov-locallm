@@ -137,8 +137,8 @@ func TestSwapHW(t *testing.T) {
 		t.Fatalf("EnterJob: %v", err)
 	}
 	cfg := hwtest.Config(t, exe, testutil.FreePort(t),
-		config.Model{ID: "big1", Path: big[0].Path, Args: big[0].Args},
-		config.Model{ID: "big2", Path: big[1].Path, Args: big[1].Args})
+		config.Model{ID: "big1", Path: big[0].Path, Args: big[0].Args, RT: config.LlamaRuntimeSpec(exe, hwtest.DefaultArgs)},
+		config.Model{ID: "big2", Path: big[1].Path, Args: big[1].Args, RT: config.LlamaRuntimeSpec(exe, hwtest.DefaultArgs)})
 	cfg.Swap.WaitTimeout = exampleWaitTimeout(t)
 
 	var logBuf lockedBuffer

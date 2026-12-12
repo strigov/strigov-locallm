@@ -68,15 +68,17 @@ func (p *proc) exit(code int, tail []string) {
 type Backend struct {
 	Log *SyncBuffer // строки запросов фейковых процессов (формат fakeupstream)
 
-	mu      sync.Mutex
-	plans   map[string]Plan
-	cur     *proc
-	pid     int
-	starts  []string
-	defs    []config.Model
-	stopErr error
-	lines   map[string][]string
-	last    string
+	mu       sync.Mutex
+	plans    map[string]Plan
+	cur      *proc
+	pid      int
+	starts   []string
+	defs     []config.Model
+	stopErr  error
+	lines    map[string][]string
+	kinds    map[string]string // вид процесса, писавшего вывод имени последним (m.RT.Kind при Start)
+	last     string
+	catalogs [][]string // имена моделей каталогов SetCatalog (Q17)
 }
 
 var _ scheduler.Backend = (*Backend)(nil)
@@ -109,6 +111,10 @@ func (b *Backend) Start(ctx context.Context, m config.Model) (*scheduler.Upstrea
 	b.starts = append(b.starts, m.ID)
 	b.defs = append(b.defs, m)
 	b.last = m.ID
+	if b.kinds == nil {
+		b.kinds = map[string]string{}
+	}
+	b.kinds[m.ID] = m.RT.Kind
 	b.lines[m.ID] = append(b.lines[m.ID], fmt.Sprintf("--- start pid=%d ---", pid))
 	b.mu.Unlock()
 	if pl.Gate != nil {
@@ -158,6 +164,26 @@ func (b *Backend) Stop(context.Context) error {
 	return nil
 }
 
+// SetCatalog — scheduler.Backend: запоминает переданные каталоги (Catalogs).
+func (b *Backend) SetCatalog(catalog []config.Model) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ids := make([]string, len(catalog))
+	for i, m := range catalog {
+		ids[i] = m.ID
+	}
+	b.catalogs = append(b.catalogs, ids)
+}
+
+// Catalogs — имена моделей каждого каталога, переданного SetCatalog, по порядку.
+func (b *Backend) Catalogs() [][]string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([][]string, len(b.catalogs))
+	copy(out, b.catalogs)
+	return out
+}
+
 func (b *Backend) Status() scheduler.BackendStatus {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -181,6 +207,12 @@ func (b *Backend) Exit(code int, tail ...string) {
 
 // Logs — как supervisor.Logs: model "" — последняя запускавшаяся; ok == false — не запускалась.
 func (b *Backend) Logs(model string, tail int) ([]string, bool) {
+	_, _, l, ok := b.LogsOf(model, tail)
+	return l, ok
+}
+
+// LogsOf — как supervisor.LogsOf: хвост вместе с именем буфера и видом процесса, писавшего его последним.
+func (b *Backend) LogsOf(model string, tail int) (name, kind string, lines []string, ok bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if model == "" {
@@ -188,12 +220,12 @@ func (b *Backend) Logs(model string, tail int) ([]string, bool) {
 	}
 	l, ok := b.lines[model]
 	if !ok {
-		return nil, false
+		return model, "", nil, false
 	}
 	if tail > 0 && len(l) > tail {
 		l = l[len(l)-tail:]
 	}
-	return slices.Clone(l), true
+	return model, b.kinds[model], slices.Clone(l), true
 }
 
 func (b *Backend) AppendLog(model string, lines ...string) {

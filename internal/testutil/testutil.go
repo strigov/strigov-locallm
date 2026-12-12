@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -57,15 +58,56 @@ func BuildFakeUpstream(t testing.TB) string {
 	return buildPath
 }
 
-// FreePort — свободный порт на 127.0.0.1 (listen :0, затем close).
+const (
+	freePortMin = 20000
+	freePortMax = 40000
+)
+
+var (
+	portsMu    sync.Mutex
+	usedPorts  = map[int]bool{}
+	portCursor = freePortMin + int((uint64(os.Getpid())*1103515245+uint64(time.Now().UnixNano()))%(freePortMax-freePortMin+1))
+)
+
+// FreePort — свободный порт на 127.0.0.1 вне динамического диапазона Windows (20000–40000) и без повторов в этом
+// процессе (при исчерпании диапазона — запасной подбор через :0 без повторов).
 func FreePort(t testing.TB) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	portsMu.Lock()
+	defer portsMu.Unlock()
+
+	span := freePortMax - freePortMin + 1
+	for range span {
+		p := portCursor
+		portCursor++
+		if portCursor > freePortMax {
+			portCursor = freePortMin
+		}
+		if usedPorts[p] {
+			continue
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err != nil {
+			continue
+		}
+		_ = ln.Close()
+		usedPorts[p] = true
+		return p
 	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
+	for range 256 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		if !usedPorts[p] {
+			usedPorts[p] = true
+			return p
+		}
+	}
+	t.Fatal("FreePort: no unused free port found")
+	return 0
 }
 
 // ProcessAlive — процесс с этим PID существует и ещё не завершился.
@@ -88,6 +130,20 @@ func KillPID(pid int) {
 		_ = p.Kill()
 		_ = p.Release()
 	}
+}
+
+// Taskkill — taskkill /f процесса p, пока тест удерживает его дескриптор (os.Process.WithHandle): PID не может
+// достаться другому процессу на время вызова. Процесс уже ожидан (Wait) — ошибка, taskkill не вызывается.
+func Taskkill(p *os.Process) ([]byte, error) {
+	var out []byte
+	var runErr error
+	err := p.WithHandle(func(uintptr) {
+		out, runErr = exec.Command("taskkill", "/f", "/pid", fmt.Sprint(p.Pid)).CombinedOutput()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("process %d handle: %w", p.Pid, err)
+	}
+	return out, runErr
 }
 
 // StubFile создаёт пустой файл (и каталоги к нему).

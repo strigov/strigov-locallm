@@ -51,3 +51,12 @@ func stripFinalPathPrefix(s string) string {
 	}
 	return strings.TrimPrefix(s, `\\?\`)
 }
+
+// withinPath — p равен d или лежит внутри него (сравнение без учёта регистра, по границе компонента).
+func withinPath(p, d string) bool {
+	if strings.EqualFold(p, d) {
+		return true
+	}
+	prefix := strings.TrimRight(d, `\`) + `\`
+	return len(p) > len(prefix) && strings.EqualFold(p[:len(prefix)], prefix)
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net"
@@ -35,6 +36,8 @@ type testConf struct {
 	Profiles                                                                map[string]map[string][]string // профили: id модели → имя профиля → args
 	ModelsMode                                                              string                         // "" — models в locallm.yaml (legacy); "file" — в <Dir>\models.yaml; "absent" — ни ключа, ни файла
 	Headers                                                                 bool                           // заглушки моделей — заголовки GGUF (llama, context_length 131072, embedding_length 4096)
+	NoServerExe                                                             bool                           // без llama.server_exe и llama.default_args (п. 13 F2)
+	ModelsText                                                              string                         // не пусто — <Dir>\models.yaml этим текстом ({models} — <Dir>\models, {dir} — <Dir>); models в locallm.yaml нет
 }
 
 func yamlList(v []string) string {
@@ -101,15 +104,24 @@ func writeTestConfig(t *testing.T, c testConf) string {
 	case "absent":
 		modelsKey = ""
 	}
+	if c.ModelsText != "" {
+		text := strings.NewReplacer("{models}", filepath.Join(c.Dir, "models"), "{dir}", c.Dir).Replace(c.ModelsText)
+		if err := os.WriteFile(filepath.Join(c.Dir, "models.yaml"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		modelsKey = ""
+	}
+	llamaKeys := fmt.Sprintf("  server_exe: '%s'\n  default_args: []\n", c.ServerExe)
+	if c.NoServerExe {
+		llamaKeys = ""
+	}
 	y := fmt.Sprintf(`server:
   listen: %s
   api_keys_file: '%s'
   admin_key_file: '%s'
   state_file: '%s'
 llama:
-  server_exe: '%s'
-  port: %d
-  default_args: []
+%s  port: %d
   load_timeout: 30s
   stop_timeout: 5s
   log_lines: 1000
@@ -129,7 +141,7 @@ logging:
   max_size_mib: 10
   max_files: 5
 %s%s`, c.Listen, filepath.Join(c.Dir, "keys.txt"), filepath.Join(c.Dir, "admin-key.txt"), filepath.Join(c.Dir, "state.json"),
-		c.ServerExe, c.Port, c.DefaultModel, c.Cooldown, c.WaitTimeout,
+		llamaKeys, c.Port, c.DefaultModel, c.Cooldown, c.WaitTimeout,
 		c.VramSource, filepath.Join(c.Dir, "logs"), c.Extra, modelsKey)
 	path := filepath.Join(c.Dir, "locallm.yaml")
 	if err := os.WriteFile(path, []byte(y), 0o644); err != nil {
@@ -174,6 +186,16 @@ func readFile(t *testing.T, path string) string {
 	return string(b)
 }
 
+// failLog — содержимое единственного файла резервной диагностики host-fail-*.log в папке logs (Q23) и его путь.
+func failLog(t *testing.T, logs string) (string, string) {
+	t.Helper()
+	m, _ := filepath.Glob(filepath.Join(logs, "host-fail-*.log"))
+	if len(m) != 1 {
+		t.Fatalf("fail logs in %s: %v", logs, m)
+	}
+	return readFile(t, m[0]), m[0]
+}
+
 func TestRunBadFlagExits2(t *testing.T) {
 	f, s := newTestSys(t)
 	if code := run([]string{"--bogus", "--no-dialog"}, s); code != 2 {
@@ -182,11 +204,12 @@ func TestRunBadFlagExits2(t *testing.T) {
 	if !strings.Contains(f.stderr.String(), "-bogus") || !strings.Contains(f.stderr.String(), "(exit code 2)") || len(f.dialogs) != 0 {
 		t.Fatalf("stderr %q, dialogs %v", f.stderr.String(), f.dialogs)
 	}
-	if log := readFile(t, logging.FallbackPath()); !strings.Contains(log, `msg="locallm-host failed to start"`) || !strings.Contains(log, "exit_code=2") {
+	logs := filepath.Dir(logging.FallbackPath())
+	if log, _ := failLog(t, logs); !strings.Contains(log, `msg="locallm-host failed to start"`) || !strings.Contains(log, "exit_code=2") {
 		t.Fatalf("fallback log: %s", log)
 	}
 	if code := run([]string{"--bogus"}, s); code != 2 || len(f.dialogs) != 1 ||
-		!strings.Contains(f.dialogs[0], "failed to start (exit code 2)") || !strings.Contains(f.dialogs[0], "Log: "+logging.FallbackPath()) {
+		!strings.Contains(f.dialogs[0], "failed to start (exit code 2)") || !strings.Contains(f.dialogs[0], "Log: "+filepath.Join(logs, "host-fail-")) {
 		t.Fatalf("dialog: code %d, %v", code, f.dialogs)
 	}
 }
@@ -327,6 +350,69 @@ func TestRunLogsConfigWarnings(t *testing.T) {
 	}
 	log := readFile(t, filepath.Join(dir, "logs", "host.log"))
 	if !strings.Contains(log, `msg="config warning"`) || !strings.Contains(log, "no-such-models-dir") || !strings.Contains(log, "skipped") {
+		t.Fatalf("host.log: %s", log)
+	}
+}
+
+// §8.4: swap.default_model — имя варианта; подменённая функция загрузки получает имя запуска его модели; имя запуска
+// передаётся как раньше. При старте каждый прочитанный список — строка bias list loaded (§14) без содержимого.
+func TestPreloadDefaultVariant(t *testing.T) {
+	f, s := newTestSys(t)
+	dir := t.TempDir()
+	for _, p := range []string{filepath.Join(dir, "llama", "llama-server.exe"), filepath.Join(dir, "models", "m.gguf")} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const secret = "SENTINEL-list-41"
+	if err := os.WriteFile(filepath.Join(dir, "models", "ru.json"), []byte(`[[1, false], [2, -5], [3, 0]] `), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "models", secret+".json"), []byte(`[[9,false]]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	text := "version: 2\nruntimes:\n  l:\n    kind: llama\n    dir: '{dir}\\llama'\nmodels:\n  m:\n    runtime: l\n    path: '{models}\\m.gguf'\n" +
+		"    profiles:\n      p: ['-c', '8192']\n    variants:\n      ru: {logit_bias_file: '{models}\\ru.json'}\n      x: {logit_bias_file: '{models}\\" + secret + ".json'}\n"
+	for _, tc := range []struct{ def, want string }{
+		{"m-p-ru", "m-p"}, {"m-ru", "m"}, {"m-p", "m-p"}, {"m", "m"},
+	} {
+		cfgPath := writeTestConfig(t, testConf{Dir: dir, DefaultModel: tc.def, ModelsText: text})
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var loaded []string
+		preloadDefault(slog.New(slog.NewTextHandler(io.Discard, nil)), defaultLaunchName(cfg), false,
+			func(m string) error { loaded = append(loaded, m); return nil })
+		if !slices.Equal(loaded, []string{tc.want}) {
+			t.Fatalf("%s: loaded %v", tc.def, loaded)
+		}
+	}
+	// Строки журнала при старте (порт занят — код 6 после журнала).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	cfgPath := writeTestConfig(t, testConf{Dir: dir, Listen: ln.Addr().String(), DefaultModel: "m-ru", ModelsText: text})
+	if code := run([]string{"--no-dialog", "--config", cfgPath}, s); code != 6 {
+		t.Fatalf("exit code %d, stderr %q", code, f.stderr.String())
+	}
+	log := readFile(t, filepath.Join(dir, "logs", "host.log"))
+	ru := filepath.Join(dir, "models", "ru.json")
+	// Ожидаемые поля записи — в той же кодировке slog (путь с пробелом — в кавычках, \ экранированы).
+	var want bytes.Buffer
+	slog.New(slog.NewTextHandler(&want, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+		if a.Key == slog.TimeKey || a.Key == slog.LevelKey {
+			return slog.Attr{}
+		}
+		return a
+	}})).Info("bias list loaded", "file", ru, "entries", 3, "bytes", len("[[1,false],[2,-5],[3,0]]"))
+	if !strings.Contains(log, strings.TrimSpace(want.String())) ||
+		strings.Count(log, `msg="bias list loaded"`) != 2 || strings.Contains(log, "[[") {
 		t.Fatalf("host.log: %s", log)
 	}
 }

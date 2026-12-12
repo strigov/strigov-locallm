@@ -137,6 +137,8 @@ func cloneCatalog(ms []config.Model) []config.Model {
 	out := make([]config.Model, len(ms))
 	for i, m := range ms {
 		m.Args = slices.Clone(m.Args)
+		m.Variants = nil                        // автомат вариантов не видит (§4.4) и не держит их списков смещений
+		m.BiasFiles = slices.Clone(m.BiasFiles) // пути исходных файлов списков — для проверки источников в Prepare (§6.2)
 		out[i] = m
 	}
 	return out

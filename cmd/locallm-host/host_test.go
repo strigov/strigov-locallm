@@ -338,9 +338,8 @@ func TestE2EReleaseBuildHasNoFaultInjection(t *testing.T) {
 func TestE2EBadFlagExits2(t *testing.T) {
 	p := startHost(t, []string{"--bogus"})
 	wantStartFail(t, p, 2, "-bogus")
-	b, err := os.ReadFile(filepath.Join(p.appData, "locallm", "logs", "host.log"))
-	if err != nil || !strings.Contains(string(b), "exit_code=2") {
-		t.Fatalf("fallback log in LOCALAPPDATA: %v\n%s", err, b)
+	if b, _ := failLog(t, filepath.Join(p.appData, "locallm", "logs")); !strings.Contains(b, "exit_code=2") {
+		t.Fatalf("fallback log in LOCALAPPDATA: %s", b)
 	}
 }
 
@@ -388,7 +387,6 @@ func TestE2EBusyListenExits6(t *testing.T) {
 func TestE2EUnconfirmedStopExits7AndJobKillsChild(t *testing.T) {
 	e := startServing(t, "LOCALLM_E2E_FAULT=stop")
 	pidA := e.waitReady(t, "a")
-	t.Cleanup(func() { testutil.KillPID(pidA) })
 	go func() { _, _, _ = e.call(http.MethodPost, "/api/swap", `{"model":"b"}`, e.key) }() // ответа не будет: хост выходит
 	if code := e.p.waitExit(t, 30*time.Second); code != 7 {
 		t.Fatalf("exit code %d, want 7; output:\n%s", code, e.p.out.String())
@@ -418,7 +416,6 @@ func TestE2EServeImplicitSwapAndTaskkill(t *testing.T) {
 		}
 	}
 	pidA := e.waitReady(t, "a")
-	t.Cleanup(func() { testutil.KillPID(pidA) })
 
 	const marker = "e2e-request-body-marker-7f3a"
 	resp, body, err = e.call(http.MethodPost, "/v1/chat/completions",
@@ -437,7 +434,6 @@ func TestE2EServeImplicitSwapAndTaskkill(t *testing.T) {
 		t.Fatalf("the answer must come from model b: %v %s", err, body)
 	}
 	pidB := e.waitReady(t, "b")
-	t.Cleanup(func() { testutil.KillPID(pidB) })
 	if pidB == pidA || testutil.ProcessAlive(pidA) {
 		t.Fatalf("process of a (pid %d) must exit before b (pid %d) runs", pidA, pidB)
 	}
@@ -453,7 +449,7 @@ func TestE2EServeImplicitSwapAndTaskkill(t *testing.T) {
 		}
 	}
 
-	if out, err := exec.Command("taskkill", "/f", "/pid", strconv.Itoa(e.p.cmd.Process.Pid)).CombinedOutput(); err != nil {
+	if out, err := testutil.Taskkill(e.p.cmd.Process); err != nil {
 		t.Fatalf("taskkill: %v\n%s", err, out)
 	}
 	e.p.waitExit(t, 10*time.Second)
@@ -473,7 +469,6 @@ func TestE2EFileModeProfiles(t *testing.T) {
 		t.Fatalf("/v1/models ids %q", ids)
 	}
 	pidLong := e.waitReady(t, "a-long")
-	t.Cleanup(func() { testutil.KillPID(pidLong) })
 	if n := e.completionTokens(t, "a-long"); n != 7 {
 		t.Fatalf("a-long must run with the profile arguments (--chunks 7): completion_tokens=%d", n)
 	}
@@ -482,7 +477,6 @@ func TestE2EFileModeProfiles(t *testing.T) {
 		t.Fatalf("/api/swap a: %v %v %s", err, resp, body)
 	}
 	pidA := e.waitReady(t, "a")
-	t.Cleanup(func() { testutil.KillPID(pidA) })
 	if pidA == pidLong {
 		t.Fatalf("a and a-long are different launches: the process must change (pid %d)", pidA)
 	}
@@ -494,7 +488,6 @@ func TestE2EFileModeProfiles(t *testing.T) {
 		t.Fatalf("/api/swap a-long: %v %v %s", err, resp, body)
 	}
 	pidProfile := e.waitReady(t, "a-long")
-	t.Cleanup(func() { testutil.KillPID(pidProfile) })
 	if pidProfile == pidA {
 		t.Fatalf("swapping to a-long must replace the base process (pid %d)", pidA)
 	}

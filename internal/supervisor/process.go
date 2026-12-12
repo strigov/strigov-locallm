@@ -1,4 +1,5 @@
-// Package supervisor владеет процессом llama-server (§7): Job Object, запуск, /health, остановка, вывод.
+// Package supervisor владеет процессом рантайма (§7 v3): группа процессов запуска, запуск по m.RT, /health, остановка
+// и подтверждение дерева, вывод.
 package supervisor
 
 import (
@@ -13,37 +14,54 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/strigov/strigov-locallm/internal/config"
+	"github.com/strigov/strigov-locallm/internal/runtime"
 	"github.com/strigov/strigov-locallm/internal/scheduler"
 )
 
 var _ scheduler.Backend = (*Supervisor)(nil)
 
+// treePoll — период опроса группы процессов при подтверждении выхода дерева (§7.2 v3).
+const treePoll = 50 * time.Millisecond
+
 type proc struct {
-	cmd    *exec.Cmd
-	model  string
-	pid    int
-	since  time.Time
-	gen    uint64
+	cmd   *exec.Cmd
+	model string
+	rt    string // m.RT.ID
+	kind  string // m.RT.Kind
+	pid   int
+	since time.Time
+	gen   uint64
+	processTree
 	exited chan struct{} // закрывается после выхода процесса; info валидно после этого
 	info   scheduler.ExitInfo
 	done   chan scheduler.ExitInfo // буфер 1: одно значение, затем close (Upstream.Done)
+
+	cleaned  chan struct{} // закрывается после дочистки дерева после выхода процесса; cleanErr валидно после этого
+	cleanErr error
+
+	treeMu   sync.Mutex // одна остановка дерева за раз
+	treeDone bool       // выход дерева подтверждён
 }
 
 type Supervisor struct {
-	cfg *config.Config
 	log *slog.Logger
+
+	// Ключи locallm.yaml, которые меняются только перезапуском (§4.4 v3); всё о рантайме — из m.RT.
+	host        runtime.Host
+	stopTimeout time.Duration
+	logLines    int
+
+	sources atomic.Pointer[[]string] // исходные файлы моделей действующего каталога (SetCatalog, Q17)
 
 	mu   sync.Mutex
 	cur  *proc
@@ -51,33 +69,66 @@ type Supervisor struct {
 	last string
 	gen  uint64 // счётчик запусков супервизора (для строки-разделителя)
 
-	terminate    func(*os.Process) error // тестовый шов; по умолчанию TerminateProcess через Kill
-	pollInterval time.Duration           // 250 мс (§7.3)
-	portWait     time.Duration           // 5 с (§7.2 п. 1)
+	treeHooks
+	pollInterval time.Duration // 250 мс (§7.3)
+	portWait     time.Duration // 5 с (§7.2 п. 1)
 	health       *http.Client
 }
 
+// New сохраняет из cfg только ключи перезапуска: runtime.HostFrom (порт, каталоги run и журналов), stop_timeout и
+// log_lines. Программу, папку, аргументы и вид запуска супервизор берёт из m.RT при Start (§4.4 v3).
 func New(cfg *config.Config, log *slog.Logger) *Supervisor {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	var stopTimeout time.Duration
+	var logLines int
+	if cfg != nil {
+		stopTimeout, logLines = cfg.Llama.StopTimeout, cfg.Llama.LogLines
+	}
 	return &Supervisor{
-		cfg:          cfg,
 		log:          log,
+		host:         runtime.HostFrom(cfg),
+		stopTimeout:  stopTimeout,
+		logLines:     logLines,
 		bufs:         map[string]*ringBuffer{},
-		terminate:    func(p *os.Process) error { return p.Kill() },
+		treeHooks:    newTreeHooks(),
 		pollInterval: 250 * time.Millisecond,
 		portWait:     5 * time.Second,
 		health:       &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}},
 	}
 }
 
-// Start — §4.4 / §7.2–7.3.
-func (s *Supervisor) Start(ctx context.Context, m config.Model) (*scheduler.Upstream, error) {
-	if st := s.Status(); st.Running {
-		return nil, fmt.Errorf("llama-server is already running (model %q, pid %d)", st.Model, st.PID)
+// SetCatalog — действующий каталог планировщика (scheduler.Backend, Q17): супервизор держит только пути исходных
+// файлов его моделей (runtime.CatalogSources) и передаёт их в Prepare (Host.Sources).
+func (s *Supervisor) SetCatalog(catalog []config.Model) {
+	src := runtime.CatalogSources(catalog)
+	s.sources.Store(&src)
+}
+
+// Sources — пути исходных файлов моделей последнего каталога SetCatalog (копия; nil — каталога ещё не было).
+func (s *Supervisor) Sources() []string {
+	if p := s.sources.Load(); p != nil {
+		return slices.Clone(*p)
 	}
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(s.cfg.Llama.Port))
+	return nil
+}
+
+// prepareLaunch — runtime.Prepare; тестовый шов (F12 П3).
+var prepareLaunch = runtime.Prepare
+
+// Start — §7.1 v3: (1) итог дочистки прошлого дерева; (2) свободный порт; (3) runtime.Prepare; (4) отдельная группа
+// процессов до исполнения; (5) готовность по Launch.ReadyLoaded. Upstream.Kind = m.RT.Kind.
+func (s *Supervisor) Start(ctx context.Context, m config.Model) (*scheduler.Upstream, error) {
+	if err := s.awaitPrevious(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.refuse(m); err != nil {
+		return nil, err
+	}
+	host := s.host
+	host.Environ = os.Environ()
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(host.Port))
 	if err := s.waitPortFree(ctx, addr); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			// load_timeout истёк во время ожидания порта: это таймаут, а не port_busy (§7.2 п. 1).
@@ -87,16 +138,63 @@ func (s *Supervisor) Start(ctx context.Context, m config.Model) (*scheduler.Upst
 		s.log.Error("llama-server port busy", "model", m.ID, "addr", addr, "err", err)
 		return nil, &LoadError{Reason: "port_busy", ExitCode: -1, Tail: []string{err.Error()}}
 	}
-	p, err := s.spawn(m)
+	// П3: исходники каталога, действующего в момент сверки, — после ожидания порта (Reconfigure мог прийти во время него).
+	host.Sources = s.Sources()
+	l, err := prepareLaunch(m, host)
+	for _, bak := range l.Preserved {
+		s.log.Warn("run file not written by the host preserved as backup", "model", m.ID, "path", bak)
+	}
+	if err != nil {
+		return nil, s.refused(m, err)
+	}
+	attrs := []any{"model", m.ID, "runtime", m.RT.ID, "kind", m.RT.Kind}
+	if m.RT.Kind == config.KindStrata {
+		attrs = append(attrs, "source", l.Source, "derived", l.Derived, "overridden", l.Overridden, "dropped", l.Dropped)
+	}
+	s.log.Info("launch prepared", attrs...)
+	p, err := s.spawn(ctx, m, l)
 	if err != nil {
 		return nil, err
 	}
 	u := &url.URL{Scheme: "http", Host: addr}
-	if err := s.waitReady(ctx, p, u); err != nil {
+	if err := s.waitReady(ctx, p, u, l.ReadyLoaded); err != nil {
 		return nil, err
 	}
-	s.log.Info("llama-server ready", "model", m.ID, "pid", p.pid, "gen", p.gen, "load_ms", time.Since(p.since).Milliseconds())
-	return scheduler.NewUpstream(m.ID, u, p.pid, p.done), nil
+	s.log.Info("llama-server ready", "model", m.ID, "runtime", p.rt, "kind", p.kind, "pid", p.pid, "gen", p.gen,
+		"load_ms", time.Since(p.since).Milliseconds())
+	up := scheduler.NewUpstream(m.ID, u, p.pid, p.done)
+	up.Kind = m.RT.Kind
+	if m.RT.Kind == config.KindStrata {
+		up.ContextLength = l.ContextLength
+		up.Vision = l.Vision
+	}
+	return up, nil
+}
+
+// awaitPrevious — §7.1 п. 1: процесс прошлого запуска жив — ошибка «уже запущен»; вышел, а дерево дочищается —
+// ждать итога дочистки (не дольше трёх попыток по stop_timeout); не подтверждено — ErrStopUnconfirmed.
+func (s *Supervisor) awaitPrevious(ctx context.Context) error {
+	s.mu.Lock()
+	p := s.cur
+	s.mu.Unlock()
+	if p == nil {
+		return nil
+	}
+	select {
+	case <-p.exited:
+	default:
+		return fmt.Errorf("llama-server is already running (model %q, pid %d)", p.model, p.pid)
+	}
+	select {
+	case <-p.cleaned:
+	case <-ctx.Done():
+		s.log.Error("start cancelled while the previous backend tree was being cleaned up", "model", p.model, "gen", p.gen)
+		return scheduler.ErrStopUnconfirmed
+	}
+	if p.cleanErr != nil {
+		return scheduler.ErrStopUnconfirmed
+	}
+	return nil
 }
 
 func (s *Supervisor) waitPortFree(ctx context.Context, addr string) error {
@@ -117,70 +215,94 @@ func (s *Supervisor) waitPortFree(ctx context.Context, addr string) error {
 	}
 }
 
-// childEnv исключает настройки llama-server, которыми управляет хост.
-func childEnv(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, entry := range env {
-		name, _, _ := strings.Cut(entry, "=")
-		name = strings.ToUpper(name)
-		if name != "LLAMA_API_KEY" && !strings.HasPrefix(name, "LLAMA_ARG_") {
-			out = append(out, entry)
-		}
+// refuse — отказ до Prepare (ПР11, §5.2): рантайм модели был недоступен при сборке каталога — runtime_unavailable
+// (текст D8, если программа уже вернулась, иначе §5.2 с причиной). nil — запуск разрешён.
+func (s *Supervisor) refuse(m config.Model) error {
+	msg, refused := m.RT.Refusal()
+	if !refused {
+		return nil
 	}
-	return out
+	s.log.Warn("launch refused", "model", m.ID, "runtime", m.RT.ID, "reason", config.RefusalReason, "key", "")
+	return &LoadError{Reason: config.RefusalReason, ExitCode: config.RefusalExitCode, Tail: []string{msg}, Msg: msg}
 }
 
-func (s *Supervisor) spawn(m config.Model) (*proc, error) {
-	argv := s.cfg.Argv(m)
-	redact, lookahead := argumentRedactor(s.cfg.Llama.DefaultArgs, m.Args)
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir = filepath.Dir(s.cfg.Llama.ServerExe)
-	cmd.Env = childEnv(os.Environ())
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+// refused — ошибка runtime.Prepare как LoadError{prepare | runtime_unavailable} (§7.1 п. 3); процесс не запускался.
+func (s *Supervisor) refused(m config.Model, err error) error {
+	reason, key, msg := "prepare", "", err.Error()
+	var re *runtime.Error
+	if errors.As(err, &re) {
+		if re.Reason != "" {
+			reason = re.Reason
+		}
+		key = re.Key
+	}
+	attrs := []any{"model", m.ID, "runtime", m.RT.ID, "reason", reason, "key", key}
+	if re != nil && re.Err != nil {
+		attrs = append(attrs, "err", re.Err) // подробности (пути, системная ошибка) — только в журнал хоста (Q16)
+	}
+	s.log.Warn("launch refused", attrs...)
+	return &LoadError{Reason: reason, ExitCode: -1, Tail: []string{msg}, Msg: msg}
+}
+
+// spawn создаёт отдельную группу процессов до исполнения программы и подключает оба потока вывода.
+func (s *Supervisor) spawn(ctx context.Context, m config.Model, l runtime.Launch) (*proc, error) {
+	redact, lookahead := argumentRedactor(m.RT.DefaultArgs, m.Args)
+	cmd := exec.Command(l.Exe, l.Args...)
+	cmd.Dir = l.Dir
+	cmd.Env = l.Env
+	spawnErr := func(err error) error {
+		s.log.Error("llama-server spawn failed", "model", m.ID, "runtime", m.RT.ID, "kind", m.RT.Kind, "err", err)
+		return &LoadError{Reason: "spawn", ExitCode: -1, Tail: []string{err.Error()}}
+	}
 	outR, outW, err := os.Pipe()
 	if err != nil {
-		return nil, &LoadError{Reason: "spawn", ExitCode: -1, Tail: []string{err.Error()}}
+		return nil, spawnErr(err)
 	}
 	errR, errW, err := os.Pipe()
 	if err != nil {
 		outR.Close()
 		outW.Close()
-		return nil, &LoadError{Reason: "spawn", ExitCode: -1, Tail: []string{err.Error()}}
+		return nil, spawnErr(err)
 	}
 	cmd.Stdout, cmd.Stderr = outW, errW
-
-	s.mu.Lock()
-	if s.cur != nil {
-		s.mu.Unlock()
+	closePipes := func() {
 		outR.Close()
-		outW.Close()
 		errR.Close()
+	}
+
+	// Stop при завершении хоста должен увидеть уже созданную группу или отменённый запуск.
+	// Проверяем контекст и публикуем процесс под одной блокировкой с проверкой s.cur.
+	s.mu.Lock()
+	if s.cur != nil || ctx.Err() != nil {
+		s.mu.Unlock()
+		closePipes()
+		outW.Close()
 		errW.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, &LoadError{Reason: "timeout", ExitCode: -1, Tail: []string{err.Error()}}
+		}
 		return nil, errors.New("llama-server is already running")
 	}
 	s.gen++
 	gen := s.gen
 	buf := s.bufs[m.ID]
 	if buf == nil {
-		buf = newRingBuffer(s.cfg.Llama.LogLines)
+		buf = newRingBuffer(s.logLines)
 		s.bufs[m.ID] = buf
 	}
-	s.mu.Unlock()
-
-	startErr := cmd.Start()
+	tree, err := s.startTree(cmd)
 	outW.Close()
 	errW.Close()
-	if startErr != nil {
-		outR.Close()
-		errR.Close()
-		s.log.Error("llama-server spawn failed", "model", m.ID, "err", startErr)
-		return nil, &LoadError{Reason: "spawn", ExitCode: -1, Tail: []string{startErr.Error()}}
+	if err != nil {
+		s.mu.Unlock()
+		closePipes()
+		return nil, spawnErr(err)
 	}
-	p := &proc{cmd: cmd, model: m.ID, pid: cmd.Process.Pid, since: time.Now(), gen: gen,
-		exited: make(chan struct{}), done: make(chan scheduler.ExitInfo, 1)}
-	buf.Add(fmt.Sprintf("--- start %s pid=%d gen=%d ---", time.Now().UTC().Format(time.RFC3339), p.pid, gen))
+	pid := cmd.Process.Pid
+	p := &proc{cmd: cmd, model: m.ID, rt: m.RT.ID, kind: m.RT.Kind, pid: pid, since: time.Now(), gen: gen, processTree: tree,
+		exited: make(chan struct{}), done: make(chan scheduler.ExitInfo, 1), cleaned: make(chan struct{})}
+	buf.AddStart(fmt.Sprintf("--- start %s pid=%d gen=%d ---", time.Now().UTC().Format(time.RFC3339), p.pid, gen), m.RT.Kind)
 	mark := buf.Mark()
-	s.mu.Lock()
 	s.cur, s.last = p, m.ID
 	s.mu.Unlock()
 
@@ -189,7 +311,7 @@ func (s *Supervisor) spawn(m config.Model) (*proc, error) {
 	go func() { defer readers.Done(); readLines(outR, buf, redact, lookahead) }()
 	go func() { defer readers.Done(); readLines(errR, buf, redact, lookahead) }()
 	go s.wait(p, buf, mark, &readers)
-	s.log.Info("llama-server started", "model", m.ID, "pid", p.pid, "gen", gen)
+	s.log.Info("llama-server started", "model", m.ID, "runtime", p.rt, "kind", p.kind, "pid", p.pid, "gen", gen)
 	return p, nil
 }
 
@@ -268,6 +390,8 @@ func readLines(r *os.File, buf *ringBuffer, redact *strings.Replacer, lookahead 
 	}
 }
 
+// wait — выход процесса: событие выхода доставляется сразу (Upstream.Done), дерево дочищается параллельно (§7.2 v3);
+// до подтверждения дочистки Status() сообщает прежний запуск.
 func (s *Supervisor) wait(p *proc, buf *ringBuffer, mark uint64, readers *sync.WaitGroup) {
 	_ = p.cmd.Wait()
 	code := -1
@@ -281,18 +405,15 @@ func (s *Supervisor) wait(p *proc, buf *ringBuffer, mark uint64, readers *sync.W
 	case <-time.After(time.Second):
 	}
 	p.info = scheduler.ExitInfo{Code: code, At: time.Now(), Tail: buf.Since(mark, 20, 4096)}
-	s.mu.Lock()
-	if s.cur == p {
-		s.cur = nil
-	}
-	s.mu.Unlock()
 	close(p.exited)
 	p.done <- p.info
 	close(p.done)
-	s.log.Info("llama-server exited", "model", p.model, "pid", p.pid, "gen", p.gen, "exit_code", code)
+	s.log.Info("llama-server exited", "model", p.model, "runtime", p.rt, "kind", p.kind, "pid", p.pid, "gen", p.gen, "exit_code", code)
+	p.cleanErr = s.stopTree(context.Background(), p)
+	close(p.cleaned)
 }
 
-// Stop — §7.4: до трёх попыток TerminateProcess с ожиданием stop_timeout.
+// Stop останавливает всю группу запуска и подтверждает её выход, до трёх попыток по stop_timeout.
 func (s *Supervisor) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	p := s.cur
@@ -300,29 +421,76 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
-	return s.stopProc(ctx, p)
+	return s.stopTree(ctx, p)
 }
 
-func (s *Supervisor) stopProc(ctx context.Context, p *proc) error {
-	for attempt := 1; attempt <= 3; attempt++ {
-		if err := s.terminate(p.cmd.Process); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			s.log.Warn("TerminateProcess failed", "model", p.model, "pid", p.pid, "gen", p.gen, "attempt", attempt, "err", err)
-		}
-		t := time.NewTimer(s.cfg.Llama.StopTimeout)
-		select {
-		case <-p.exited:
-			t.Stop()
-			return nil
-		case <-ctx.Done():
-			t.Stop()
-			s.log.Error("llama-server stop interrupted; exit not confirmed", "model", p.model, "pid", p.pid, "gen", p.gen)
-			return scheduler.ErrStopUnconfirmed
-		case <-t.C:
-			s.log.Warn("llama-server did not exit within stop_timeout", "model", p.model, "pid", p.pid, "gen", p.gen, "attempt", attempt)
-		}
+func (s *Supervisor) stopTree(ctx context.Context, p *proc) error {
+	p.treeMu.Lock()
+	defer p.treeMu.Unlock()
+	if p.treeDone {
+		return nil
 	}
-	s.log.Error("llama-server exit not confirmed after 3 attempts", "model", p.model, "pid", p.pid, "gen", p.gen)
+	begin := time.Now()
+	var active uint32
+	// exited будит ожидание один раз — в момент выхода процесса; закрытый канал готов всегда, поэтому после
+	// срабатывания он обнуляется, и дальше опрос идёт раз в treePoll (§7.2 v3).
+	exited := p.exited
+	for attempt := 1; attempt <= 3; attempt++ {
+		s.terminateTree(p, attempt)
+		deadline := time.Now().Add(s.stopTimeout)
+		for {
+			var empty bool
+			empty, active = s.treeEmpty(p)
+			if empty {
+				s.treeStopped(p, time.Since(begin))
+				return nil
+			}
+			if ctx.Err() != nil {
+				s.log.Error("llama-server stop interrupted; exit not confirmed", "model", p.model, "pid", p.pid, "gen", p.gen)
+				return scheduler.ErrStopUnconfirmed
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+			case <-exited:
+				exited = nil
+			case <-time.After(min(treePoll, time.Until(deadline))):
+			}
+		}
+		s.log.Warn("backend tree did not exit within stop_timeout", "model", p.model, "pid", p.pid, "gen", p.gen,
+			"attempt", attempt, "active", active)
+	}
+	s.log.Error("backend tree did not exit", "model", p.model, "gen", p.gen, "active", active)
 	return scheduler.ErrStopUnconfirmed
+}
+
+// treeEmpty — завершились основной процесс и вся группа запуска.
+func (s *Supervisor) treeEmpty(p *proc) (bool, uint32) {
+	n, err := s.treeActive(p)
+	if err != nil {
+		s.log.Warn("job query failed", "model", p.model, "gen", p.gen, "err", err)
+		return false, n
+	}
+	select {
+	case <-p.exited:
+		return n == 0, n
+	default:
+		return false, n
+	}
+}
+
+// treeStopped — выход дерева подтверждён (вызывается под p.treeMu).
+func (s *Supervisor) treeStopped(p *proc, waited time.Duration) {
+	p.treeDone = true
+	p.closeTree()
+	s.mu.Lock()
+	if s.cur == p {
+		s.cur = nil
+	}
+	s.mu.Unlock()
+	s.log.Info("backend tree stopped", "model", p.model, "gen", p.gen, "waited_ms", waited.Milliseconds())
 }
 
 func (s *Supervisor) Status() scheduler.BackendStatus {
@@ -337,6 +505,13 @@ func (s *Supervisor) Status() scheduler.BackendStatus {
 // Logs — последние tail строк буфера модели; model "" — последняя запускавшаяся модель.
 // ok == false — модель ещё не запускалась.
 func (s *Supervisor) Logs(model string, tail int) ([]string, bool) {
+	_, _, lines, ok := s.LogsOf(model, tail)
+	return lines, ok
+}
+
+// LogsOf — Logs вместе с именем буфера (model "" — последняя запускавшаяся модель) и видом процесса, писавшего его
+// последним: заголовок журнала движка (ПР10) относится к тому же буферу, что и хвост, и после выгрузки модели.
+func (s *Supervisor) LogsOf(model string, tail int) (name, kind string, lines []string, ok bool) {
 	s.mu.Lock()
 	if model == "" {
 		model = s.last
@@ -344,9 +519,10 @@ func (s *Supervisor) Logs(model string, tail int) ([]string, bool) {
 	buf := s.bufs[model]
 	s.mu.Unlock()
 	if buf == nil {
-		return nil, false
+		return model, "", nil, false
 	}
-	return buf.Last(tail), true
+	kind, lines = buf.Snapshot(tail) // вид и хвост — одним снимком буфера (Q19)
+	return model, kind, lines, true
 }
 
 // ForgetLogs забывает буферы вывода имён ids (§6.8 спецификации v2: имена, удалённые из каталога), кроме буфера

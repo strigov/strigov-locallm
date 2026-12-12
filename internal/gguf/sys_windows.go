@@ -25,12 +25,16 @@ func openShared(path string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}
-	return os.NewFile(uintptr(h), "gguf"), nil
+	f := os.NewFile(uintptr(h), "gguf")
+	if err := checkDiskFile(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
-// reparse — точка повторной обработки: символическая ссылка, junction, заглушка облачного хранилища (§8.2). Поиск её
-// не обходит и в выдачу не берёт. Признак — FILE_ATTRIBUTE_REPARSE_POINT; без атрибутов — биты режима Go.
-func reparse(fi fs.FileInfo) bool {
+// IsReparse — точка повторной обработки: символическая ссылка, junction, заглушка облачного хранилища (§8.2).
+func IsReparse(fi fs.FileInfo) bool {
 	if d, ok := fi.Sys().(*syscall.Win32FileAttributeData); ok {
 		return d.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0
 	}

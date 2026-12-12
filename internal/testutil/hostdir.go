@@ -3,8 +3,10 @@ package testutil
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,8 +19,12 @@ type HostOptions struct {
 	Stubs        []string // файлы в <Dir>\models: заголовок GGUF (llama, context_length 131072; имя с "mmproj" — проектор clip)
 	Legacy       bool     // модели в locallm.yaml (режим legacy); иначе — в <Dir>\models.yaml (если Models не пуст)
 	ServerExe    string   // llama.server_exe; "" — исполняемый файл теста
-	LlamaPort    int      // llama.port; 0 — 18081
-	StateFile    string   // server.state_file; "" — <Dir>\state.json
+	NoServerExe  bool     // без ключа llama.server_exe (и default_args): хост без неявного рантайма (v3 §5.4)
+	// ModelsText — models.yaml целым текстом (документы версии 2); {models} — каталог моделей, {dir} — Dir. Не пусто —
+	// Models и Legacy не используются.
+	ModelsText string
+	LlamaPort  int    // llama.port; 0 — 18081
+	StateFile  string // server.state_file; "" — <Dir>\state.json
 }
 
 // HostDir — пути тестового каталога хоста.
@@ -69,14 +75,20 @@ func NewHostDir(t testing.TB, o HostOptions) HostDir {
 	var b strings.Builder
 	fmt.Fprintf(&b, "server:\n  listen: 127.0.0.1:18080\n  api_keys_file: '%s'\n  admin_key_file: '%s'\n  state_file: '%s'\n",
 		h.Keys, h.AdminKey, h.State)
-	fmt.Fprintf(&b, "llama:\n  server_exe: '%s'\n  port: %d\n  default_args: []\n  stop_timeout: 5s\n", exe, port)
+	if o.NoServerExe {
+		fmt.Fprintf(&b, "llama:\n  port: %d\n  stop_timeout: 5s\n", port)
+	} else {
+		fmt.Fprintf(&b, "llama:\n  server_exe: '%s'\n  port: %d\n  default_args: []\n  stop_timeout: 5s\n", exe, port)
+	}
 	b.WriteString("swap:\n  swap_cooldown: 0s\n  wait_timeout: 30s\n")
 	if o.DefaultModel != "" {
 		fmt.Fprintf(&b, "  default_model: %s\n", o.DefaultModel)
 	}
 	fmt.Fprintf(&b, "vram:\n  source: none\nlogging:\n  dir: '%s'\nmodels_dirs: ['%s']\n", filepath.Join(dir, "logs"), h.ModelsDir)
 	models := strings.ReplaceAll(o.Models, "{models}", h.ModelsDir)
-	if o.Legacy {
+	if o.ModelsText != "" {
+		h.WriteModelsText(t, o.ModelsText)
+	} else if o.Legacy {
 		b.WriteString("models:\n" + models)
 	} else if o.Models != "" {
 		writeText(t, h.ModelsFile, "version: 1\nmodels:\n"+models)
@@ -94,6 +106,119 @@ func (h HostDir) WriteModels(t testing.TB, models string) {
 		return
 	}
 	writeText(t, h.ModelsFile, "version: 1\nmodels:\n"+strings.ReplaceAll(models, "{models}", h.ModelsDir))
+}
+
+// WriteModelsText перезаписывает models.yaml целым текстом: {models} — каталог моделей, {dir} — Dir.
+func (h HostDir) WriteModelsText(t testing.TB, text string) {
+	t.Helper()
+	writeText(t, h.ModelsFile, strings.NewReplacer("{models}", h.ModelsDir, "{dir}", h.Dir).Replace(text))
+}
+
+// StrataOption настраивает раскладку FakeStrata.
+type StrataOption func(*strataCfg)
+
+type strataCfg struct {
+	exeCopy    bool
+	runConfigs map[string]map[string]any
+	preset     []string
+}
+
+// WithFakeStrataExe копирует собранный fakeupstream.exe в terminal\0.1.75.2\python\python.exe и создаёт components\.
+func WithFakeStrataExe() StrataOption {
+	return func(c *strataCfg) { c.exeCopy = true }
+}
+
+// WithFakeStrataRunConfig добавляет run-конфиг install\<name>.
+func WithFakeStrataRunConfig(name string, cfg map[string]any) StrataOption {
+	return func(c *strataCfg) {
+		if c.runConfigs == nil {
+			c.runConfigs = map[string]map[string]any{}
+		}
+		c.runConfigs[name] = cfg
+	}
+}
+
+// WithFakeStrataPreset записывает preset.json в корень раскладки Strata (J8).
+func WithFakeStrataPreset(args []string) StrataOption {
+	return func(c *strataCfg) { c.preset = append([]string(nil), args...) }
+}
+
+// FakeStrata — раскладка установки Strata в root (как у kinds.Check): terminal\0.1.75.2\{python\python.exe,
+// serve\server.py, VERSION}, components\ и junction terminal\current на папку версии. Возвращает root.
+func FakeStrata(t testing.TB, root string, opts ...StrataOption) string {
+	t.Helper()
+	var sc strataCfg
+	for _, opt := range opts {
+		opt(&sc)
+	}
+	ver := filepath.Join(root, "terminal", "0.1.75.2")
+	for _, f := range []string{filepath.Join("python", "python.exe"), filepath.Join("serve", "server.py")} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(ver, f)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeText(t, filepath.Join(ver, f), "")
+	}
+	if sc.exeCopy {
+		exeBytes, err := os.ReadFile(BuildFakeUpstream(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ver, "python", "python.exe"), exeBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeText(t, filepath.Join(ver, "VERSION"), "0.1.75.2\n")
+	if err := os.MkdirAll(filepath.Join(root, "components"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(root, "terminal", "current"), ver).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v\n%s", err, out)
+	}
+	if len(sc.runConfigs) > 0 {
+		installDir := filepath.Join(root, "install")
+		if err := os.MkdirAll(installDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, cfg := range sc.runConfigs {
+			data, err := json.MarshalIndent(cfg, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(installDir, name), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(sc.preset) > 0 {
+		data, err := json.Marshal(sc.preset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "preset.json"), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+// RunConfig пишет run-конфиг Strata (§5.5 п. 19) с args и, если vision, объектом vision. Возвращает path.
+func RunConfig(t testing.TB, path string, args []string, vision bool) string {
+	t.Helper()
+	cfg := map[string]any{"exe": "component:strata-engine", "tokenizer": `C:\Strata\packs\t\tokenizer`, "model_name": "m", "args": args}
+	if vision {
+		cfg["vision"] = map[string]any{}
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 // GGUF пишет синтетический заголовок GGUF v3 без тензоров: general.architecture = arch, general.type = kind

@@ -1,14 +1,45 @@
-# models.yaml — модели locallm-host. Файл перезаписывает веб-панель, комментарии при этом не сохраняются.
+# models.yaml — рантаймы и модели locallm-host (версия 2, спецификация v3 §5.1).
+# Файл перезаписывает веб-панель, комментарии при этом не сохраняются.
 # После ручной правки: панель → «Применить файл» или перезапуск хоста.
-version: 1
+version: 2
+runtimes:
+  llama:
+    kind: llama
+    dir: 'C:\llama'
+    models_dirs: ['C:\models']
+    default_args: ['-ngl', '99', '-np', '1', '-fa', 'on', '--cache-reuse', '256', '--no-webui']
+  strata-qfn:
+    kind: strata
+    dir: 'C:\Strata-QFN'
+  strata-q4:
+    kind: strata
+    dir: 'C:\Strata-Q4'
 models:
   qwen-coder:
+    runtime: llama
     path: 'C:\models\unsloth--Qwen3.8-27B-GGUF\Qwen3.8-27B-UD-IQ3_XXS.gguf'
     args: ['-c', '32768']
     profiles:
       long: ['-c', '65536', '-ctk', 'q8_0', '-ctv', 'q8_0']
   gemma:
+    runtime: llama
     path: 'C:\models\google-- gemma-4-26B-q4-0-it-GGUF\gemma-4-26B_q4_0-it.gguf'
     args: ['-c', '16384', '--mmproj', 'C:\models\google-- gemma-4-26B-q4-0-it-GGUF\mmproj-gemma-4-26B-A4B-it-Q8_0.gguf']
   tiny:
+    runtime: llama
     path: 'C:\models\LiquidAI--LFM2.5-2.6B-GGUF\LFM2.5-2.6B-QAD-Q4_0.gguf'
+  qfn:
+    runtime: strata-qfn
+    path: 'C:\Strata-QFN\install\strata-iq3_xxs.json'
+    profiles:
+      128k: ['--max-context', '131072']
+  qwen4:
+    runtime: strata-q4
+    path: 'C:\Strata-Q4\install\strata-qwen4-35b-a3b-ud-q4_k_xl.json'
+    args: ['--max-context', '262144']
+    profiles:
+      128k: ['--max-context', '131072']
+      400k: ['--max-context', '409600']
+    variants:
+      ru-soft: {logit_bias_file: 'C:\Strata-Q4\russian\bias-soft-cyrillic.json'}
+      ru: {logit_bias_file: 'C:\Strata-Q4\russian\ban-cjk.json'}

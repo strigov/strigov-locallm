@@ -48,6 +48,7 @@ type Auth struct {
 type secret struct {
 	hash    [32]byte
 	expires time.Time
+	local   bool // сессия по одноразовому коду из трея (Actor.Local)
 }
 
 // NewAuth — adminKeys из LoadOrCreateAdminKeys; log nil — журнал отбрасывается.
@@ -93,7 +94,7 @@ func (a *Auth) Login(otp, adminKey string, now time.Time) (string, time.Time, er
 	}
 	token := randomToken()
 	expires := now.Add(sessionTTL)
-	a.sessions = pushBounded(unexpired(a.sessions, now), secret{hash: sha256.Sum256([]byte(token)), expires: expires}, maxSessions)
+	a.sessions = pushBounded(unexpired(a.sessions, now), secret{hash: sha256.Sum256([]byte(token)), expires: expires, local: method == "otp"}, maxSessions)
 	a.log.Info("admin login", "method", method, "session", sessionID(token))
 	return token, expires, nil
 }
@@ -108,8 +109,8 @@ func (a *Auth) Check(bearer string, now time.Time) (Actor, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.sessions = unexpired(a.sessions, now)
-	if find(a.sessions, bearer) >= 0 {
-		return Actor{Kind: KindAdmin, Session: sessionID(bearer)}, nil
+	if i := find(a.sessions, bearer); i >= 0 {
+		return Actor{Kind: KindAdmin, Session: sessionID(bearer), Local: a.sessions[i].local}, nil
 	}
 	if a.locked(now) {
 		return Actor{}, ErrTooManyAttempts

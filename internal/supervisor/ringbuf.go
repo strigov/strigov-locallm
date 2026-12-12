@@ -14,6 +14,7 @@ type ringBuffer struct {
 	next  int
 	n     int
 	total uint64
+	kind  string // вид процесса, писавшего буфер последним: ставит AddStart после успешного запуска (под mu)
 }
 
 func newRingBuffer(capacity int) *ringBuffer {
@@ -24,12 +25,32 @@ func newRingBuffer(capacity int) *ringBuffer {
 }
 
 func (b *ringBuffer) Add(line string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.addLocked(line)
+}
+
+// AddStart — строка начала запуска вместе с видом процесса (Q19): одной записью, после успешного запуска, так что
+// вид буфера всегда относится к его последним строкам.
+func (b *ringBuffer) AddStart(line, kind string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.kind = kind
+	b.addLocked(line)
+}
+
+// Snapshot — вид процесса и не больше n последних строк одним снимком.
+func (b *ringBuffer) Snapshot(n int) (string, []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.kind, b.lastLocked(n)
+}
+
+func (b *ringBuffer) addLocked(line string) {
 	if len(line) > maxLineBytes {
 		line = line[:maxLineBytes]
 	}
 	line = strings.ToValidUTF8(line, "")
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.lines[b.next] = line
 	b.next = (b.next + 1) % len(b.lines)
 	if b.n < len(b.lines) {
@@ -43,12 +64,6 @@ func (b *ringBuffer) Mark() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.total
-}
-
-func (b *ringBuffer) Last(n int) []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.lastLocked(n)
 }
 
 // Since — не больше n последних строк после mark, суммарно не больше maxBytes.

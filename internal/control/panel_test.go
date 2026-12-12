@@ -97,3 +97,64 @@ func TestOpenPanelUnavailable(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+// AC23, §12.2: OpenPanelAt("runtimes") — тот же адрес, что OpenPanel, с &go=runtimes последним параметром фрагмента;
+// "" и "add-runtime" — прежний адрес и переход на форму; код работает в Login.
+func TestOpenPanelAtRuntimes(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Server.Listen = "127.0.0.1:18080"
+	var opened []string
+	auth := NewAuth(nil, nil)
+	ctl := New(Options{Live: config.NewLive(cfg), Auth: auth, Lang: func() string { return "en" },
+		OpenURL: func(u string) error { opened = append(opened, u); return nil }})
+	for _, target := range []string{"runtimes", "add-runtime", ""} {
+		if err := ctl.OpenPanelAt(target); err != nil {
+			t.Fatalf("%q: %v", target, err)
+		}
+	}
+	if len(opened) != 3 {
+		t.Fatalf("opened %q", opened)
+	}
+	m := regexp.MustCompile(`^http://127.0.0.1:18080/ui/#otp=([A-Za-z0-9_-]{43})&lang=en&go=runtimes$`).FindStringSubmatch(opened[0])
+	if m == nil {
+		t.Fatalf("runtimes: %q", opened[0])
+	}
+	if !regexp.MustCompile(`^http://127.0.0.1:18080/ui/#otp=[A-Za-z0-9_-]{43}&lang=en&go=add-runtime$`).MatchString(opened[1]) {
+		t.Fatalf("add-runtime: %q", opened[1])
+	}
+	if !regexp.MustCompile(`^http://127.0.0.1:18080/ui/#otp=[A-Za-z0-9_-]{43}&lang=en$`).MatchString(opened[2]) {
+		t.Fatalf("empty target: %q", opened[2])
+	}
+	if _, _, err := auth.Login(m[1], "", time.Now()); err != nil {
+		t.Fatalf("code from the runtimes address: %v", err)
+	}
+	// Без языка трея go идёт сразу после кода.
+	cfg2 := &config.Config{}
+	cfg2.Server.Listen = "127.0.0.1:18080"
+	var plain string
+	if err := New(Options{Live: config.NewLive(cfg2), Auth: NewAuth(nil, nil),
+		OpenURL: func(u string) error { plain = u; return nil }}).OpenPanelAt("runtimes"); err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^http://127.0.0.1:18080/ui/#otp=[A-Za-z0-9_-]{43}&go=runtimes$`).MatchString(plain) {
+		t.Fatalf("no language: %q", plain)
+	}
+}
+
+// §12.2: цель вне списка — ошибка, браузер не вызывается и код не выпускается.
+func TestOpenPanelAtUnknownTarget(t *testing.T) {
+	opened := 0
+	ctl, _ := panelController("127.0.0.1:18080", func(string) error { opened++; return nil })
+	for _, target := range []string{"models", "Runtimes", "runtimes&x=1", "../runtimes", "add-runtime ", "settings"} {
+		err := ctl.OpenPanelAt(target)
+		if !errors.Is(err, ErrUnknownPanelTarget) {
+			t.Fatalf("%q: err %v", target, err)
+		}
+		if strings.Contains(err.Error(), "otp") {
+			t.Fatalf("%q: error text %q", target, err.Error())
+		}
+	}
+	if opened != 0 {
+		t.Fatalf("browser opened %d times", opened)
+	}
+}

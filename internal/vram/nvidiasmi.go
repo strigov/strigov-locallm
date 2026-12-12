@@ -8,10 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/windows"
 )
 
 var smiArgs = []string{"--query-gpu=memory.used", "--format=csv,noheader,nounits"}
@@ -76,7 +73,7 @@ func parseSMI(out []byte) (int64, error) {
 // runHidden запускает процесс без окна (§8.3); дочерний процесс наследует Job Object хоста (§7.1).
 func runHidden(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	hideWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

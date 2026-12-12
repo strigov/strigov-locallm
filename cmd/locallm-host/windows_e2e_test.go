@@ -47,7 +47,6 @@ func TestE2ESecondInstanceOpensPanel(t *testing.T) {
 func TestE2EQuitExits0AndStopsModel(t *testing.T) {
 	e := startServing(t, "LOCALLM_E2E_QUIT=stdin")
 	pid := e.waitReady(t, "a")
-	t.Cleanup(func() { testutil.KillPID(pid) })
 	if _, err := io.WriteString(e.p.stdin, "quit\n"); err != nil {
 		t.Fatal(err)
 	}

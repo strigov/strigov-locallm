@@ -85,14 +85,11 @@ func ReadInfo(ctx context.Context, path string) (Info, error) {
 		return Info{}, err
 	}
 	defer f.Close()
-	if err := checkDiskFile(f); err != nil {
-		return Info{}, err
-	}
 	st, err := f.Stat()
 	if err != nil {
-		return Info{}, fmt.Errorf("stat: %w", unwrapPath(err))
+		return Info{}, fmt.Errorf("stat: %w", UnwrapPath(err))
 	}
-	if st.IsDir() {
+	if !shardModeOK(st.Mode()) {
 		return Info{}, errors.New("not a regular disk file")
 	}
 	deadline := time.Now().Add(readTimeout) // один срок §8.1 на метаданные и обход шардов
@@ -113,8 +110,8 @@ func ReadInfo(ctx context.Context, path string) (Info, error) {
 	return in, nil
 }
 
-// unwrapPath убирает путь из *os.PathError: ошибки пакета пути не содержат.
-func unwrapPath(err error) error {
+// UnwrapPath убирает путь из *os.PathError: ошибки пакета пути не содержат.
+func UnwrapPath(err error) error {
 	var pe *os.PathError
 	if errors.As(err, &pe) {
 		return pe.Err
@@ -525,5 +522,5 @@ func ioErr(err error) error {
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return ErrTruncated
 	}
-	return fmt.Errorf("read: %w", unwrapPath(err))
+	return fmt.Errorf("read: %w", UnwrapPath(err))
 }

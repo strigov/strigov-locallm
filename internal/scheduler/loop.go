@@ -65,7 +65,7 @@ func New(cfg *config.Config, b Backend, p vram.Probe, init Init, onFatal func(er
 		onFatal = func(error) {}
 	}
 	s := &Scheduler{
-		cfg:     cfg,
+		cfg:     cfg.Settings(), // без каталога: его списки смещений не живут дольше каталога (Q7)
 		params:  Params{SwapCooldown: cfg.Swap.SwapCooldown, MaxQueue: cfg.Swap.MaxQueue, FailedTTL: cfg.Swap.FailedTTL},
 		backend: b, probe: p, onFatal: onFatal, log: log,
 		events: make(chan envelope, 64), stopped: make(chan struct{}),
@@ -73,6 +73,7 @@ func New(cfg *config.Config, b Backend, p vram.Probe, init Init, onFatal func(er
 		runCtx: context.Background(),
 	}
 	s.snap.Store(newSnapshot(s.st, s.params))
+	b.SetCatalog(s.st.Catalog) // Q17: каталог супервизору — явно
 	return s
 }
 
@@ -101,6 +102,11 @@ func (s *Scheduler) handle(env envelope) {
 	}
 	next, effs := step(s.st, env.ev, time.Now(), s.params) // при Halted — без эффектов (E15)
 	s.st = next
+	if _, ok := env.ev.(evReconfigure); ok && cmdErr(effs) == nil {
+		// П3 (Q20, Q21): принятый каталог — бэкенду до публикации снимка и до эффектов шага: любой последующий
+		// StartModel и Prepare видят исходники нового каталога.
+		s.backend.SetCatalog(s.st.Catalog)
+	}
 	if g, ok := env.ev.(evWaiterGone); ok {
 		delete(s.waiters, g.ID)
 	}
@@ -339,6 +345,7 @@ func (s *Scheduler) Resume() error { return s.command(evResume{}) }
 
 // Reconfigure — замена каталога (C15g, C15); guard — отказ *InUseError, если удаляемое имя занято (RC0).
 // Каталог копируется: вызывающий может дальше менять свой срез.
+// Принятый каталог передаётся и Backend (SetCatalog, Q17) — в цикле владельца, до публикации и эффектов (П3).
 func (s *Scheduler) Reconfigure(catalog []config.Model, guard bool) error {
 	return s.command(evReconfigure{Catalog: cloneCatalog(catalog), Guard: guard})
 }

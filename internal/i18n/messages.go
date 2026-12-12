@@ -17,6 +17,9 @@ const (
 	MenuQuit
 	MenuMore
 	MenuLanguage
+	MenuRuntimes           // §12.1 v3: «Рантаймы и папки…»
+	MenuAddRuntime         // §12.1 v3: «Добавить рантайм…»
+	MenuRuntimeUnavailable // пометка модели недоступного рантайма в «Загрузить ▸»
 
 	// Строка состояния (§11.1).
 	StatusHalted
@@ -62,6 +65,10 @@ var ru = [keyCount]string{
 	MenuMore:      "Остальные — в панели",
 	MenuLanguage:  "Язык · Language",
 
+	MenuRuntimes:           "Рантаймы и папки…",
+	MenuAddRuntime:         "Добавить рантайм…",
+	MenuRuntimeUnavailable: "рантайм недоступен",
+
 	StatusHalted:       "Ошибка: хост завершается",
 	StatusLoading:      "Загружается: %s…",
 	StatusReady:        "Готова: %s",
@@ -101,6 +108,10 @@ var en = [keyCount]string{
 	MenuMore:      "More in the panel",
 	MenuLanguage:  "Language",
 
+	MenuRuntimes:           "Runtimes and folders…",
+	MenuAddRuntime:         "Add runtime…",
+	MenuRuntimeUnavailable: "runtime unavailable",
+
 	StatusHalted:       "Error: host is shutting down",
 	StatusLoading:      "Loading: %s…",
 	StatusReady:        "Ready: %s",
@@ -139,6 +150,10 @@ var zh = [keyCount]string{
 	MenuQuit:      "退出",
 	MenuMore:      "其余模型请在面板中查看",
 	MenuLanguage:  "语言 · Language",
+
+	MenuRuntimes:           "运行时和文件夹…",
+	MenuAddRuntime:         "添加运行时…",
+	MenuRuntimeUnavailable: "运行时不可用",
 
 	StatusHalted:       "错误：主机正在退出",
 	StatusLoading:      "正在加载：%s…",

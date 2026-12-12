@@ -36,7 +36,7 @@ func TestS1KillHostKillsLlamaServer(t *testing.T) {
 	before := nvidiaUsedMiB(t)
 	host, child := startJobHost(t, exe, model, hwtest.DefaultArgs, 8081, 5*time.Minute)
 	loaded := nvidiaUsedMiB(t)
-	t.Logf("S1: baseline=%d MiB, loaded=%d MiB, host=%d, llama-server=%d", before, loaded, host, child)
+	t.Logf("S1: baseline=%d MiB, loaded=%d MiB, host=%d, llama-server=%d", before, loaded, host.Pid, child)
 	killHostAndWaitChild(t, host, child)
 	time.Sleep(2 * time.Second)
 	out, _ := exec.Command("tasklist", "/fi", "imagename eq llama-server.exe", "/fo", "csv", "/nh").Output()
